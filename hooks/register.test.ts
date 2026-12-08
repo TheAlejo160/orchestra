@@ -198,7 +198,8 @@ test('an Antigravity (Gemini) agent streams its tool steps into the pane and its
   expect(String(started.result)).toContain('effort high')
   expect(argv.join(' ')).toContain('--model gemini-3.8-flash-high')
   expect(argv.join(' ')).not.toContain('--effort')
-  expect(argv.join(' ')).toContain('--sandbox --dangerously-skip-permissions')
+  expect(argv.join(' ')).toContain('--mode accept-edits --sandbox')
+  expect(argv.join(' ')).not.toContain('--dangerously-skip-permissions')
   await new Promise(resolve => setTimeout(resolve, 20))
 
   const ui = await $.ui.mount({ plugin: 'orchestra', surface: 'desktop', ...PANE })
@@ -431,9 +432,11 @@ test('OpenCode, Copilot and Kimi models are read from their CLIs, and a model th
   const board = await $.tool.call({ tool: 'mcp__orchestra__board', action: 'read' } as never)
   expect(String(board.result)).toContain('pickle → orchestrator: Report:')
 
-  // Copilot is always auto: a named model and an effort are dropped, never passed.
+  // Copilot is always auto and rejects an incompatible override.
   const cp = await $.tool.call({ tool: 'mcp__orchestra__delegate', provider: 'copilot', model: 'claude-sonnet-5.5', effort: 'high', label: 'cp', task: 'Review' } as never)
-  expect(String(cp.result)).toContain('model auto')
+  expect(String(cp.result)).toContain('only supports model auto')
+  const cpAuto = await $.tool.call({ tool: 'mcp__orchestra__delegate', provider: 'copilot', model: 'auto', label: 'cp', task: 'Review' } as never)
+  expect(String(cpAuto.result)).toContain('model auto')
   await new Promise(resolve => setTimeout(resolve, 60))
   expect(runs[1]).toContain('copilot -p')
   expect(runs[1]).not.toContain('--model')
@@ -480,7 +483,7 @@ test('a model out of credits is left out alone, not its whole CLI, and a sign-in
     return { value: { code: ok ? 0 : 1, signal: null } } as never
   })
   await $.session.start({ source: 'startup', cwd: '/p' } as never)
-  await $.tool.call({ tool: 'mcp__orchestra__delegate', provider: 'agy', model: 'claude-sonnet-4-6', label: 'agy-sonnet', task: 'Read' } as never)
+  await $.tool.call({ tool: 'mcp__orchestra__delegate', provider: 'agy', model: 'claude-sonnet-4-6', allowFallback: true, label: 'agy-sonnet', task: 'Read' } as never)
   await $.tool.call({ tool: 'mcp__orchestra__delegate', provider: 'kimi', model: 'kimi-code/k3', label: 'k', task: 'Read' } as never)
   await new Promise(resolve => setTimeout(resolve, 80))
 
@@ -503,7 +506,54 @@ test('a model out of credits is left out alone, not its whole CLI, and a sign-in
   expect(routing).toContain('The person ruled out, never pick: gemini-3.8-flash-high')
 })
 
-test('Codex offers only the newest model of each line, read live from the CLI', async ($, on) => {
+test('Junie models are read from junie list-models into the routing prompt', async ($, on) => {
+  memoryFs(on)
+  mock.clock(on, { now: 0 })
+  mock.store(on)
+  for (const name of ['agent.register', 'tool.register', 'command.register'] as const) on(name, () => ({ value: undefined }) as never)
+  on('ui.open', () => ({ value: { isPlaced: true } }) as never)
+  on('session.usage', () => ({ value: { rateLimits: [], context: { window: 200_000 } } }) as never)
+  on('session.start', () => ({ cwd: '/p' }) as never)
+  on('session.cwd', () => ({ value: '/p' }) as never)
+  on('prompt.compose', () => ({ sections: [] }) as never)
+  on('process.run', (_$, e) => {
+    const isJunie = e.argv.join(' ').includes('junie list-models')
+    const stdout = isJunie ? JSON.stringify({ models: [{ id: 'junie-lite', displayName: 'Junie Lite', efforts: [] }] }) : ''
+    return { value: { exitCode: isJunie ? 0 : 1, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } } as never
+  })
+  await $.session.start({ source: 'startup', cwd: '/p' } as never)
+  await new Promise(resolve => setTimeout(resolve, 30))
+  const routing = ((await $.prompt.compose({ model: 'claude-opus-5-5', promptModel: 'claude-opus-5-5', surfaces: ['terminal'], tools: [], outputStyle: null, traits: [], sections: [] } as never)) as { sections: { id: string; text: string }[] }).sections.find(x => x.id === 'orchestra:routing')?.text ?? ''
+  expect(routing).toMatch(/- junie: junie-lite/)
+})
+
+test('a Junie Lite-only refusal leaves out every listed Junie model but junie-lite and retries there', async ($, on) => {
+  memoryFs(on)
+  await bootWith($, on, [
+    { provider: 'junie', id: 'gpt-6.1-terra', name: 'Terra', window: 0, efforts: ['low'] },
+    { provider: 'junie', id: 'claude-sonnet-5-5', name: 'Sonnet', window: 0, efforts: ['low'] },
+    { provider: 'junie', id: 'junie-lite', name: 'Junie Lite', window: 0, efforts: [] },
+  ])
+  on('session.cwd', () => ({ value: '/p' }) as never)
+  const ran: string[] = []
+  on('process.spawn', async function* (_$, e) {
+    const cmd = e.argv.join(' ')
+    ran.push(cmd)
+    const ok = cmd.includes('junie-lite')
+    const line = ok ? { type: 'result', status: 'success', summary: 'Done.' }
+      : { type: 'result', status: 'failed', errors: ["Model 'gpt-6.1-terra' is unavailable with Junie Lite-only access."] }
+    yield { stream: 'stdout' as const, text: `${JSON.stringify(line)}\n` }
+    return { value: { code: ok ? 0 : 1, signal: null } } as never
+  })
+  await $.session.start({ source: 'startup', cwd: '/p' } as never)
+  await $.tool.call({ tool: 'mcp__orchestra__delegate', provider: 'junie', model: 'gpt-6.1-terra', allowFallback: true, label: 'j', task: 'Fix it' } as never)
+  await new Promise(resolve => setTimeout(resolve, 80))
+  expect(ran.some(cmd => cmd.includes('--model junie-lite'))).toBe(true)
+  const sonnet = await $.tool.call({ tool: 'mcp__orchestra__delegate', provider: 'junie', model: 'claude-sonnet-5-5', task: 'x' } as never)
+  expect(String(sonnet.result)).toContain('Lite-only')
+})
+
+test('Codex recommends the newest model of each line and allows an explicit advertised older model', async ($, on) => {
   memoryFs(on)
   mock.clock(on, { now: 0 })
   mock.store(on)
@@ -520,10 +570,23 @@ test('Codex offers only the newest model of each line, read live from the CLI', 
   on('ui.open', () => ({ value: { isPlaced: true } }) as never)
   on('session.usage', () => ({ value: { rateLimits: [], context: { window: 200_000 } } }) as never)
   on('session.start', () => ({ cwd: '/p' }) as never)
+  on('process.spawn', async function* () {
+    yield { stream: 'stdout' as const, text: '{"type":"item.completed","item":{"type":"agent_message","text":"OK"}}\n' }
+    return { value: { code: 0, signal: null } } as never
+  })
+  let finish = () => {}
+  const finished = new Promise<void>(resolve => { finish = resolve })
+  on('prompt.submit', (_$, e) => {
+    finish()
+    return { submitted: true, ...e } as never
+  })
   await $.session.start({ source: 'startup', cwd: '/p' } as never)
 
   const old = await $.tool.call({ tool: 'mcp__orchestra__delegate', provider: 'codex', model: 'gpt-5.6-sol', task: 'x' } as never)
-  expect(String(old.result)).toContain('Available: gpt-6.1-sol, gpt-6-astra, gpt-6.1-terra, gpt-6-luna.')
+  expect(String(old.result)).toContain('model gpt-5.6-sol')
+  const route = await $.tool.call({ tool: 'mcp__orchestra__delegate', action: 'route', provider: 'codex', tier: 'small' } as never)
+  expect(JSON.parse(String(route.result)).selected.model.id).toBe('gpt-6-luna')
+  await finished
 })
 
 test('a long note between agents reaches the board condensed by Haiku, unless Haiku drops a path', async ($, on) => {

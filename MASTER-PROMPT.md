@@ -1,4 +1,4 @@
-# Master prompt: "orchestra" for Claude Code
+# Master prompt: "orchestra" for every coding AI
 
 **English** · [Español](PROMPT-MAESTRO.md)
 
@@ -9,11 +9,19 @@ This prompt has two uses:
 
 It detects which AI agents are installed on the machine and adapts to them. Each agent can be turned on, turned off or configured without touching code.
 
-**How to use it:** open a new Claude Code session (CLI or desktop app). Open it in the folder where you want the mod, or in the folder of the mod you already have. Copy everything below the line and paste it as the first message. You can add a last line with whatever you want changed, for example: "no Kimi; Copilot always on auto; add Cursor".
+**How to use it:** open a new session in any coding AI (Claude Code, Codex, Antigravity, Copilot, Gemini CLI, OpenCode and so on). Open it in the folder where you want orchestra, or in the folder of the one you already have. Parts that only exist in Claude Code (the `$` API, `claude plugin` commands) apply when you build the mod. Copy everything below the line and paste it as the first message. You can add a last line with whatever you want changed, for example: "no Kimi; Copilot always on auto; add Cursor".
 
 ---
 
-I want you to build or upgrade a Claude Code mod called **orchestra**: a multi-agent orchestrator. It splits work between Claude subagents and the agents of other CLIs installed on my machine, makes them coordinate without stepping on each other, and shows it all in a pane.
+I want you to build or upgrade **orchestra** (version 0.17.0 or later): a multi-agent orchestrator. It splits work between Claude subagents and the agents of other CLIs installed on my machine, makes them coordinate without stepping on each other, and shows it all in a pane. It must work with all coding AIs, not only Claude Code.
+
+It has three surfaces that share one runtime:
+
+1. **The Claude Code mod** (`hooks/register.tsx`): the pane, the board, the file guard, the Haiku relay and `delegate`.
+2. **The lean skill** (`skills/skill/SKILL.md`): `sh install-skill.sh` copies it into the skills folder of each agent it finds (Claude Code, Codex, Copilot, Gemini/Antigravity, OpenCode, Kimi, Junie).
+3. **The portable CLI and MCP server** (`node orchestra.mjs mcp`, stdio): tools `doctor`, `route`, `panel`, `ui`, `board`, `delegate`, `chat`, `stop`, `report` and `feedback`, plus a local Web UI. `sh install-orchestra.sh codex|agy|copilot|gemini|qwen|claude|opencode|junie|kimi [project]` registers it in each host. Codex also gets a SessionStart hook.
+
+For an existing checkout, the [portable guide](PORTABLE.md) documents the shared CLI/MCP runtime. Use `node orchestra.mjs doctor` before adding adapters. It needs Node 22.18 or newer, or 24.
 
 ## 0. Working rules (before anything else)
 
@@ -24,6 +32,8 @@ I want you to build or upgrade a Claude Code mod called **orchestra**: a multi-a
 5. Do not change the CLIs' global configuration. The mod only reads what it needs.
 6. Before you download or install anything, ask me first, and say what it is, where it comes from and how big it is.
 7. Work in phases, and show me the results of phases 1 and 2 before you write any code.
+8. Adapt to the user's language, expertise, goals, and requested detail. Be concise, but don't omit information or checks needed for an accurate, safe result. For software, follow the project's architecture and clean-code conventions, choose data structures for the task, test relevant behavior, and use OOP only when it fits. For other fields, use the relevant methods, evidence, units, rubrics, and audience. Don't invent claims or force software practices onto them.
+9. Keep work efficient: inspect only relevant context, avoid rereading unchanged files, reuse existing code and dependencies, and run the smallest checks that verify the change. State material uncertainty instead of guessing.
 
 ## 1. Phase 1: detect the environment
 
@@ -44,6 +54,7 @@ Always use a login shell to inherit my PATH: `/bin/zsh -lc '…'` on macOS, `bas
 | OpenCode | `opencode` |
 | GitHub Copilot CLI | `copilot` |
 | Kimi Code | `kimi` |
+| JetBrains Junie | `junie` |
 | Cursor (its terminal agent; the IDE alone will not do) | `cursor-agent`, `agent` |
 | Z.ai / GLM (whatever its CLI is called) | `zcode`, `zai`, `glm` |
 | Qwen Code | `qwen` |
@@ -60,6 +71,11 @@ For each binary you find, work out and note:
 - **How it reports the end:** final message, output file, tokens used and errors.
 - **Account errors:** what "plan has no access", "out of credits", "limit reached" and "not signed in" look like, so the mod can recognize them later.
 - **Whether it is signed in.**
+
+The built-in providers are `claude`, `codex`, `agy`, `opencode`, `copilot` (auto only), `kimi`, `junie`, `gemini` and `qwen`. Their discovery commands live in `runtime/discovery.mjs`. Check each of these against the real CLI, because they were wrong before when guessed:
+
+- **Junie:** the final answer is in the `result` field and the tokens in `llmUsage`. An account on Junie Lite only refuses every model except `junie-lite`. Junie has no read-only mode: terminal tools stay on even with `--allowed-tools`. Never use it for read-only work or reviews.
+- **Qwen Code** emits Claude-style stream-json. **Gemini CLI** takes `--approval-mode auto_edit` while Qwen takes `auto-edit`.
 
 If an agent that usually installs separately from its app is missing (Cursor, for example), tell me and ask whether to install it. Do not install it without my yes.
 
@@ -94,12 +110,21 @@ orchestra/
   .claude-plugin/marketplace.json   to install it with /plugin install (only if I ask)
   hooks/hooks.json                  { "modules": ["./register.tsx"] }
   hooks/register.tsx                hooks, tools, pane
-  hooks/providers.ts                one adapter per external agent (if the API lets the module import the plugin's files; check)
   hooks/register.test.ts            tests
   types/index.d.ts                  the $.state contract (PluginState.orchestra)
+  runtime/providers.ts              one adapter per external agent: argv and stream parsers
+  runtime/router.ts                 `chooseRoute`, the routing policy
+  runtime/text.ts                   refusal parsing, relay, lean rules
+  runtime/workspace.mjs             claims, runs and board in `.orchestra/`
+  runtime/discovery.mjs             model discovery commands per CLI
+  orchestra.mjs                     CLI and MCP server
+  skills/skill/SKILL.md             the lean skill
+  install-orchestra.sh, install-skill.sh
 ```
 
-**Agent adapter.** Every external agent is an object of the same shape. Adding a new one (Cursor, Z.ai, …) must take only an adapter and a config entry, without touching the rest:
+**Shared modules.** The mod and the MCP server both import `runtime/providers.ts`, `runtime/router.ts` and `runtime/text.ts`. The MCP server also keeps claims, runs and the board in `runtime/workspace.mjs`, while the mod keeps them in its own store. Keep no duplicated logic: a fix in one place must reach every surface.
+
+**Agent adapter.** Every external agent is an object of the same shape (in the code it is split between the argv builder and the stream parser of `runtime/providers.ts`). Adding a new one (Cursor, Z.ai, …) must take only an adapter and a config entry, without touching the rest:
 
 ```ts
 type Adapter = {
@@ -156,6 +181,8 @@ For the judgment to work, the routing text includes:
 - `reviewer` (sonnet, high): reviews another agent's finished work, runs the tests and posts its verdict.
 - `polisher` (haiku, low)
 
+The portable `route` tool applies the same policy through `chooseRoute`, by task kind, difficulty, quota, available effort, profile preferences and past outcomes, and names the models it skipped for their tier. In Claude Code, the routing prompt lists only the newest open Codex model per line, and `delegate` rejects an unusable reviewer before the task runs.
+
 The routing text says that every Agent call sets `model` and `effort` for its part, even when that differs from the role's default. Every role carries the team rules: edit only its own files; if an edit is refused, do not work around it with Bash, but write to the owner on the board; read the board when starting; finish with a short report.
 
 ## 5. The `delegate` tool
@@ -170,6 +197,7 @@ The routing text says that every Agent call sets `model` and `effort` for its pa
 - Validate the provider and model against the catalog. If the request does not exist or is blocked, answer with the available models.
 - If the adapter is `autoOnly`, ignore the requested model and effort. With no model, use the adapter's `defaultModel`.
 - Refuse to start if another running agent holds a requested file.
+- Never route read-only work or a review to a CLI that cannot enforce read-only (Junie).
 - Claim the files, register the agent and answer at once. The process runs in the background with `$.process.spawn`, always through the login shell: `['/bin/zsh','-lc','exec "$0" "$@"', …argv]`.
 
 **While it works:** read the stream with the adapter's `readLine` and update the activity, tokens, real model, files read and files edited live. Claim whatever an external agent edits as you see it, because the CLIs edit outside Claude's guard.
@@ -196,7 +224,8 @@ If the CLI has a flag that saves its final message, use it. If not, the agent wr
 
 **Account refusals:**
 
-- If the error matches `refusal`, block that model, or the whole CLI when the error is about sign-in or the account. Rate limits expire after 2 h and the rest after 72 h; store the block in `$.store`.
+- Parse refusals with the shared code in `runtime/text.ts`, so the mod and the portable runtime recognize the same ones.
+- If the error matches `refusal`, block that model, or the whole CLI when the error is about sign-in or the account. A Junie Lite-only refusal blocks every listed model except `junie-lite` and retries there. Rate limits expire after 2 h and the rest after 72 h; store the block in `$.store`.
 - Retry **once** on another model of the same tier in the same CLI.
 - Stop offering what is blocked in the routing text. `probe` sends each model a minimal prompt, 4 at a time, and updates the blocks.
 
@@ -211,7 +240,7 @@ If the CLI has a flag that saves its final message, use it. If not, the agent wr
 
   The mod keeps `.orchestra/BOARD.md` up to date for the external agents.
 - **Tolerant recipient:** if `to` arrives in another case, as "Group: name", or with half the name, deliver it to the agent or group it means.
-- **File guard:** a `tool.call` hook on Edit, Write, MultiEdit and NotebookEdit makes the subagent claim the file when it edits it. If another running agent holds the file, the hook returns `{ deny }` with the owner's name and logs the wait. The orchestrator takes no claims. No `.catch`, so a bug in the mod never blocks work. Claims are released when the agent finishes.
+- **File guard:** a `tool.call` hook on Edit, Write, MultiEdit and NotebookEdit makes the subagent claim the file when it edits it. If another running agent holds the file, the hook returns `{ deny }` with the owner's name and logs the wait. The orchestrator takes no claims. No `.catch`, so a bug in the mod never blocks work. Claims are released when the agent finishes. Claims must be race-safe: a dead run's claim goes to exactly one taker, and a read never deletes a stale claim. Claim keys ignore case on macOS and Windows.
 - **Who does what on each file (`touches`):**
   - Per file and per agent, store the role (`edits`, `audits`, `reads` or `plans`) and the functions or classes its edits hit, taken from Edit's `old_string`/`new_string`.
   - A `Write` counts as "whole file". A Read or Grep on a file counts as a read.
@@ -256,6 +285,8 @@ One pane: `$.ui.open` plus a `ui.render` hook on `Pane`, using the elements of `
 6. **Message the team:** a recipient `Select` (agent, group or orchestrator) and an `Input` with a Send button. The message reaches the board as a note from "you".
 7. **Haiku relay:** ON/OFF, how much was condensed and the tokens saved, with the switch button on the same row.
 
+Outside Claude Code, the `panel` tool and the local Web UI (`ui` tool) show the same data: providers, quotas, agents, files, board, notes and reports.
+
 Also: the `/orchestra` command, which opens the pane, and `$.ui.status` showing "orchestra: N running".
 
 ## 8. Tests and verification
@@ -275,9 +306,11 @@ Write tests with `claude-code/testing`. Mount the pane on `terminal` **and** `de
 - Several agents on one file: their roles and functions.
 - The pane: folding and unfolding, picking an agent, sending a message, and switching the relay.
 
+Also test the portable runtime: concurrency slots reserved before launch, a run that ends when its CLI exits, and a missing config file that does not stop the server. The MCP server must answer a JSON-RPC batch with `-32600`. Tests must not depend on CLIs installed on the machine: set `PATH` to a fixture bin.
+
 Remember that in the test harness, stubs for `$` nouns return `{ value: … }`, and use `mock.clock` and `mock.store`.
 
-Pass `claude plugin validate`, `claude plugin test`, and `tsc` with no errors in `register.tsx`.
+Pass `claude plugin test .`, `claude plugin validate .`, `tsc` with no errors in `register.tsx`, `node --test runtime/*.test.mjs` and `node orchestra.mjs doctor`.
 
 Test each active CLI by hand in a temporary directory, with a minimal task that runs a command and writes the report.
 
@@ -286,6 +319,7 @@ If the mod is installed from a local marketplace, bump the version in `plugin.js
 ## 9. What to tell me when you finish
 
 - The mod's path, how it loads (hot reload, `--plugin-dir`, or a restart if it was installed), and what stayed untested.
+- Which surfaces you installed and in which hosts (`install-orchestra.sh`, `install-skill.sh`), and which hosts stayed untested.
 - That the external CLIs' write modes let them edit the project, and what sandbox each one has.
 - That every external agent that finishes opens a turn in the main chat.
 - That the Haiku relay spends a little of the Claude limits, and only on long messages.

@@ -1,0 +1,247 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light dark">
+  <script>
+    try {
+      document.querySelector('meta[name="color-scheme"]').content = localStorage.getItem('orchestra-theme') || 'light dark';
+    } catch {}
+  </script>
+  <title>Orchestra · Control &amp; Agent Workspace</title>
+  <link rel="stylesheet" href="styles.css">
+  <script src="/preload.js"></script>
+</head>
+<body>
+  <header class="top-bar">
+    <div class="brand-cluster">
+      <div class="brand-mark" aria-hidden="true">◎</div>
+      <div class="brand-copy">
+        <h1>Orchestra</h1>
+        <p class="subtitle">
+          <span id="host-badge" class="pill pill-accent">host</span>
+          <span id="cwd-label" class="mono muted">…</span>
+        </p>
+      </div>
+    </div>
+
+    <nav class="tab-nav" aria-label="Primary">
+      <button type="button" class="tab-btn active" data-tab="overview" aria-pressed="true" data-i18n="tabOverview">Resumen</button>
+      <button type="button" class="tab-btn" data-tab="chat" aria-pressed="false" data-i18n="tabChat">Chat CLI</button>
+      <button type="button" class="tab-btn" data-tab="board" aria-pressed="false" data-i18n="tabBoard">Tablero &amp; Informes</button>
+    </nav>
+
+    <div class="controls-cluster">
+      <span id="sse-badge" class="pill pill-muted" role="status" aria-live="polite">Conectando…</span>
+      <span id="concurrency-badge" class="pill pill-muted mono" title="Concurrencia activa / límite">0/4</span>
+      <button type="button" id="lean-toggle" class="btn-ghost" aria-pressed="true">Lean: ON</button>
+      <button type="button" id="profile-toggle" class="btn-ghost">balanced</button>
+      <button type="button" id="refresh-btn" class="btn-ghost" data-i18n="refresh">Actualizar cuotas</button>
+      <button type="button" id="lang-toggle" class="btn-ghost" aria-label="Cambiar idioma">ES</button>
+      <button type="button" id="theme-toggle" class="btn-ghost" aria-label="Cambiar tema">Tema</button>
+    </div>
+  </header>
+
+  <main id="app-main" class="shell">
+    <!-- TAB 1: OVERVIEW -->
+    <section id="view-overview" class="tab-panel active">
+      <div class="grid-two">
+        <section class="card" aria-labelledby="sec-quotas">
+          <div class="card-head">
+            <h2 id="sec-quotas" data-i18n="quotasTitle">Cuotas y proveedores</h2>
+            <span id="quotas-meta" class="muted small"></span>
+          </div>
+          <div id="quotas-list" class="stack"></div>
+        </section>
+
+        <section class="card" aria-labelledby="sec-team">
+          <div class="card-head">
+            <h2 id="sec-team" data-i18n="teamTitle">Agentes y grupos</h2>
+            <span id="team-meta" class="muted small"></span>
+          </div>
+          <div id="groups-row" class="chips"></div>
+          <div id="agents-list" class="stack"></div>
+        </section>
+      </div>
+
+      <div class="grid-two">
+        <section class="card" aria-labelledby="sec-files">
+          <div class="card-head">
+            <h2 id="sec-files" data-i18n="filesTitle">Archivos, reservas y símbolos</h2>
+            <span id="files-meta" class="muted small"></span>
+          </div>
+          <div id="files-list" class="stack"></div>
+        </section>
+
+        <section class="card" aria-labelledby="sec-collab">
+          <div class="card-head">
+            <h2 id="sec-collab" data-i18n="collabTitle">Trabajo conjunto y mensajes</h2>
+            <span class="muted small" data-i18n="collabHint">Tablero compartido en vivo</span>
+          </div>
+          <div id="pairs-list" class="stack compact"></div>
+          <form id="board-form" class="composer-box">
+            <div class="form-row">
+              <div class="field-inline">
+                <label for="board-to" data-i18n="toLabel">Para</label>
+                <select id="board-to" name="to"></select>
+              </div>
+              <div class="field-inline grow">
+                <label for="board-text" data-i18n="noteLabel">Nota al equipo</label>
+                <input id="board-text" name="text" type="text" required maxlength="2000" placeholder="Instrucción corta o estado…">
+              </div>
+              <button type="submit" class="btn-primary" data-i18n="send">Enviar</button>
+            </div>
+          </form>
+          <details class="activity-details" open>
+            <summary data-i18n="activityTitle">Actividad reciente</summary>
+            <ul id="events-list" class="event-list"></ul>
+          </details>
+        </section>
+      </div>
+    </section>
+
+    <!-- TAB 2: INTERACTIVE CLI CHAT & DISPATCH -->
+    <section id="view-chat" class="tab-panel" hidden>
+      <div class="chat-layout">
+        <aside class="card chat-sidebar" aria-label="Conversaciones">
+          <div class="card-head">
+            <h2 data-i18n="threadsTitle">Sesiones</h2>
+            <button type="button" id="new-chat-btn" class="btn-primary btn-sm" data-i18n="newChat">+ Nuevo</button>
+          </div>
+          <ul id="chat-threads" class="thread-list"></ul>
+        </aside>
+
+        <section class="card chat-main" aria-labelledby="chat-heading">
+          <div class="card-head">
+            <div>
+              <h2 id="chat-heading" data-i18n="chatTitle">Chat directo con agentes locales</h2>
+              <p class="muted small" data-i18n="tosNotice">Ejecuta los binarios oficiales locales en su propio sandbox y sesión nativa (--resume). Sin proxies de inferencia.</p>
+            </div>
+            <div class="chat-actions">
+              <button type="button" id="send-sidecar-btn" class="btn-ghost btn-sm" hidden data-i18n="sendToSidecar">Enviar al chat de AGY</button>
+              <button type="button" id="route-preview-btn" class="btn-ghost btn-sm" data-i18n="previewRoute">Ver enrutado</button>
+            </div>
+          </div>
+
+          <div class="chat-config-bar">
+            <div class="field">
+              <label for="chat-provider" data-i18n="providerLabel">Proveedor</label>
+              <select id="chat-provider">
+                <option value="auto">Auto (Router)</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="chat-model" data-i18n="modelLabel">Modelo</label>
+              <select id="chat-model">
+                <option value="">Auto</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="chat-effort" data-i18n="effortLabel">Esfuerzo</label>
+              <select id="chat-effort">
+                <option value="">Auto</option>
+                <option value="low">low</option>
+                <option value="medium">medium</option>
+                <option value="high">high</option>
+                <option value="xhigh">xhigh</option>
+                <option value="max">max</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="chat-mode" data-i18n="modeLabel">Permisos</label>
+              <select id="chat-mode">
+                <option value="read">Solo lectura / Plan</option>
+                <option value="write">Edición (archivos indicados)</option>
+              </select>
+            </div>
+            <div class="field grow" id="chat-files-wrap" hidden>
+              <label for="chat-files" data-i18n="filesScopeLabel">Archivos permitidos (coma)</label>
+              <input id="chat-files" type="text" placeholder="src/app.ts, README.md" autocorrect="off" autocapitalize="none" spellcheck="false">
+            </div>
+          </div>
+
+          <div id="route-hint" class="route-hint" role="status" aria-live="polite" hidden></div>
+
+          <div id="chat-messages" class="chat-messages" aria-live="polite"></div>
+
+          <form id="chat-form" class="chat-composer">
+            <label for="chat-input" class="visually-hidden" data-i18n="chatInputLabel">Mensaje para el agente</label>
+            <textarea id="chat-input" rows="3" required maxlength="24000" placeholder="Describe una tarea real de código, auditoría, diseño, educación o análisis en el proyecto… (Enter envía, Shift+Enter nueva línea)"></textarea>
+            <div class="composer-footer">
+              <span id="chat-session-meta" class="muted small mono"></span>
+              <div class="row-gap">
+                <button type="button" id="chat-stop-btn" class="btn-danger btn-sm" hidden data-i18n="stop">Detener</button>
+                <button type="submit" id="chat-send-btn" class="btn-primary" data-i18n="send">Enviar</button>
+              </div>
+            </div>
+          </form>
+        </section>
+      </div>
+    </section>
+
+    <!-- TAB 3: BOARD & REPORTS -->
+    <section id="view-board" class="tab-panel" hidden>
+      <div class="grid-two">
+        <section class="card" aria-labelledby="sec-board-md">
+          <div class="card-head">
+            <h2 id="sec-board-md">BOARD.md</h2>
+            <button type="button" id="group-modal-btn" class="btn-ghost btn-sm" data-i18n="setGroupGoal">+ Objetivo de grupo</button>
+          </div>
+          <pre id="board-md" class="code-box"></pre>
+        </section>
+
+        <section class="card" aria-labelledby="sec-reports">
+          <div class="card-head">
+            <h2 id="sec-reports" data-i18n="reportsTitle">Historial e informes</h2>
+            <label for="reports-filter" class="visually-hidden">Filtrar</label>
+            <input id="reports-filter" type="search" placeholder="Filtrar por agente, modelo o estado…" class="search-input">
+          </div>
+          <div id="reports-list" class="stack"></div>
+        </section>
+      </div>
+    </section>
+  </main>
+
+  <dialog id="report-dialog" aria-labelledby="report-dialog-title">
+    <div class="dialog-head">
+      <h1 id="report-dialog-title">Informe</h1>
+      <form method="dialog">
+        <button type="submit" class="btn-ghost btn-sm" aria-label="Cerrar">✕</button>
+      </form>
+    </div>
+    <pre id="report-dialog-body" class="code-box dialog-body"></pre>
+    <div class="dialog-foot">
+      <div class="row-gap" id="report-dialog-actions"></div>
+      <form method="dialog">
+        <button type="submit" class="btn-ghost" data-i18n="close">Cerrar</button>
+      </form>
+    </div>
+  </dialog>
+
+  <dialog id="group-dialog" aria-labelledby="group-dialog-title">
+    <div class="dialog-head">
+      <h1 id="group-dialog-title" data-i18n="setGroupGoal">Objetivo de grupo</h1>
+      <form method="dialog">
+        <button type="submit" class="btn-ghost btn-sm" aria-label="Cerrar">✕</button>
+      </form>
+    </div>
+    <form id="group-form" class="stack">
+      <div class="field">
+        <label for="group-name" data-i18n="groupNameLabel">Grupo</label>
+        <input id="group-name" type="text" required maxlength="40" placeholder="UI, Build, Review…">
+      </div>
+      <div class="field">
+        <label for="group-goal" data-i18n="groupGoalLabel">Objetivo</label>
+        <input id="group-goal" type="text" required maxlength="160" placeholder="Qué resuelve este grupo…">
+      </div>
+      <div class="dialog-foot">
+        <button type="button" id="group-cancel" class="btn-ghost" data-i18n="cancel">Cancelar</button>
+        <button type="submit" class="btn-primary" data-i18n="save">Guardar</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script type="module" src="app.js"></script>
+</body>
+</html>

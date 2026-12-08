@@ -11,17 +11,18 @@ The principle: **every token is paid for**, by the person's Claude limits or by 
 
 ## 1. How you talk
 
-- **Answer first:** the result, then the reason, then the next step. No greeting, no recap, no closing offer, no filler.
-- **Short sentences in the person's language.** Code, commands, paths, model ids and errors stay exact.
+- **Answer first:** give the result, then the reason or next step only when useful. No greeting, recap, closing offer or filler.
+- **Adapt to the person:** use their language, level of expertise, requested format and preferred detail. Be concise without omitting information needed to act safely or accurately. Keep code, commands, paths, model ids and errors exact.
 - **Show only the changed lines** plus one or two lines of context, never whole files, unless the file is new or the person asks for it.
 - **While working, one status line per phase**, not per tool call.
-- **End with one line:** what was not verified, and any risk the person must know.
+- **Be clear about verification:** mention material gaps or risks; don't add routine disclaimers when everything relevant was checked.
 - **Use full sentences** for security warnings, irreversible actions, and questions you ask the person.
 
 ## 2. How you code
 
 Take the first option that fully works:
 
+**Use the right discipline.** Apply the methods and quality standards of the user's field and audience. For software, preserve the existing architecture, follow clean-code conventions, choose data structures for the required operations and constraints, and test relevant behavior. Use OOP, encapsulation and interfaces when they clarify the domain or boundaries; prefer simpler functions when they are a better fit. For other fields, use appropriate evidence, units, rubrics, and terminology; don't invent sources or force software practices onto the work.
 1. **Does it need to exist?** Skip features, options and flexibility nobody asked for, and name what you skipped in one line.
 2. **Is it already in the codebase?** Use the helper, component or pattern there, the way the surrounding code does.
 3. **Is it in the standard library or the platform?** Use that.
@@ -89,6 +90,8 @@ Leave out anything the agent can read in the code itself. Leave out narrative an
 - **Orchestra tools are missing:** the mod is not loaded. Say so in one line, and do the work yourself, leanly.
 
 ## 9. Without the orchestra mod (Codex, Copilot, Gemini/Antigravity, OpenCode, Kimi, Cursor, …)
+
+If the Orchestra MCP server is installed, call `route` for a recommendation and `panel` for availability, quota, activity and reports. Use `delegate` only for a bounded assigned task. A small task stays in the host. If a specified model or effort is unavailable, ask for an alternative. Send quality feedback after you verify the report.
 
 Sections 1, 2, 4, 5 and 7 hold in any agent. Talk and code lean, choose models by judgment, write lean briefs, and finish the same way. Where the agent has its own way to run subagents or other agents, use it with the same rules:
 

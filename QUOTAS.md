@@ -9,7 +9,7 @@ El mod abre la pantalla interactiva de cada CLI en una terminal oculta (pty de P
 | agy | `agy` → `/usage` | cada grupo (Gemini, Claude y GPT, Argon) con sus modelos, límite semanal y de 5 h restante, "Refreshes in", y el estado de los créditos de IA | último rechazo |
 | kimi | `kimi` → `/usage` | el recuadro "Plan usage" tal cual (hoy: "No usage data available.") | último rechazo |
 | copilot | — (pide confiar en la carpeta) | solicitudes premium restantes / del mes, reinicio, plan | `gh api /copilot_internal/user` (endpoint sin documentar que usan los editores de GitHub); si falla, la cuenta propia del mod |
-| opencode | — (`/usage` solo da estadísticas locales) | modelos gratis: último rechazo | — |
+| opencode | — (`/usage` solo da estadísticas locales) | cuota desconocida; la facturación depende del modelo | — |
 
 Cuándo se lee: al empezar la sesión, cada 15 min, al terminar cada agente externo y tras `delegate` action `probe`. Las lecturas no se solapan.
 
@@ -20,3 +20,8 @@ Cuándo se lee: al empezar la sesión, cada 15 min, al terminar cada agente exte
 - Un error de un agente: "limited" hasta la hora que diga ("try again at 4:06 AM", "resets 2:40am", "in 3h 20m", ISO), 2 h si no dice ninguna; créditos o plan 72 h, o hasta que un probe vea responder al modelo. El "usage limit" de Codex bloquea todos sus modelos.
 
 El prompt de enrutado lista "Usage now" por CLI y grupo, y los modelos bloqueados con su reinicio si falta menos de 24 h.
+
+
+## Panel portátil
+
+`orchestra.mjs panel --usage` consulta `account/rateLimits/read` del Codex App Server y usa `/status` como respaldo. AGY y Kimi conservan sus pantallas de uso. Copilot conserva su consulta con `gh`. El panel muestra el origen y la hora de la lectura. Junie, Gemini CLI, Qwen y los proveedores de OpenCode aparecen con cuota desconocida si no ofrecen una fuente compatible. [Codex App Server](https://learn.chatgpt.com/docs/app-server)

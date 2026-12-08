@@ -18,6 +18,8 @@ command -v copilot  >/dev/null 2>&1 && { install_to "$HOME/.copilot/skills" "Git
 { command -v agy >/dev/null 2>&1 || command -v gemini >/dev/null 2>&1; } && { install_to "$HOME/.gemini/skills" "Gemini CLI / Antigravity"; found=1; }
 command -v opencode >/dev/null 2>&1 && { install_to "$HOME/.config/opencode/skills" "OpenCode"; found=1; }
 command -v kimi     >/dev/null 2>&1 && { install_to "$HOME/.kimi-code/skills" "Kimi Code"; found=1; }
+command -v junie    >/dev/null 2>&1 && { install_to "$HOME/.junie/skills" "Junie"; found=1; }
+command -v qwen     >/dev/null 2>&1 && { install_to "$HOME/.qwen/skills" "Qwen Code"; found=1; }
 # The shared folder that several agents also read.
 install_to "$HOME/.agents/skills" "agents that read ~/.agents/skills"
 [ "$found" = 1 ] || echo "No known agent CLI found on PATH; only ~/.agents/skills was written."

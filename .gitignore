@@ -1,4 +1,28 @@
+# Orchestra state (board, reports, claims, runs)
 .orchestra/
+
+# Build and type output
 .claude-plugin/types/
 node_modules/
+
+# System files
 .DS_Store
+Thumbs.db
+
+# Local agent and editor config
+.agents/
+.claude/
+.impeccable/
+
+# Video projects and assets that live next to the repo, not part of the mod
+promo/
+promo-*/
+alejo-avatar/
+distribucion-video-thealejo/
+skills/dev-content-studio/
+skills/estilo-video-thealejo/
+install-video-skill.sh
+*.zip
+
+# Personal notes
+arroz-con-huevo.md

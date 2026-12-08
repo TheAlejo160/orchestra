@@ -6,12 +6,17 @@
 
 **A team of AI agents that works like a senior engineer who wastes nothing.**
 
-orchestra is a mod (plugin) for [Claude Code](https://claude.com/claude-code). It hands each part of a task to the cheapest model that does that part well. That can be a Claude subagent or an agent from another CLI you have installed: Codex, Antigravity/Gemini, OpenCode, GitHub Copilot or Kimi. The agents coordinate without stepping on each other, and one pane shows you everything they do.
+orchestra hands each part of a task to the cheapest model that does that part well, and makes the agents work together without stepping on each other. It works with every coding AI you have installed: Claude Code, Codex, Antigravity (Gemini), GitHub Copilot, OpenCode, Kimi, Junie, Gemini CLI, Qwen Code, and any other agent that speaks MCP or reads skills.
 
-The repository also contains:
+You can use it in three ways, and all three share the same routing, the same board and the same file guard:
 
-- **The `orchestra` skill**, the mod's efficiency mode. The skill also works on its own in Codex, Copilot, Gemini, OpenCode and Kimi.
-- **A master prompt** that builds or upgrades the mod on your machine for the agents you have.
+| Way | For | What you get |
+|---|---|---|
+| **Claude Code mod** | Claude Code | Everything: the live pane, Claude subagents, external agents in the background, the board, the file guard, the Haiku relay and lean mode. |
+| **MCP server** | Codex, Antigravity, Copilot, Gemini CLI, Qwen Code, Junie, OpenCode, Kimi, Cursor and any MCP client | The same router, board, file claims, quotas and external agents, as MCP tools, plus a terminal panel and a local web panel. |
+| **Skill** | Any agent that loads `SKILL.md` | The efficiency rules: short answers, minimal complete code, judgment on which model to use, lean briefs. |
+
+If two hosts work in the same folder (for example Claude Code and Codex), they see the same board, reports and claims in `.orchestra/`.
 
 ---
 
@@ -19,42 +24,62 @@ The repository also contains:
 
 | File | What it is |
 |---|---|
-| `hooks/register.tsx` | The mod: routing, the `delegate` tool, the shared board, the file guard, the Haiku relay, lean mode and the pane. |
-| `skills/skill/SKILL.md` | The skill: efficiency and orchestration rules (short answers, minimal complete code, judging which model to use, lean briefs). |
-| `MASTER-PROMPT.md` · `PROMPT-MAESTRO.md` | The master prompt, in English and in Spanish, to paste into Claude Code. It detects your agents, asks about your plans, and builds or upgrades the mod. |
+| `hooks/register.tsx` | The Claude Code mod: routing, the `delegate` tool, the board, the file guard, the Haiku relay, lean mode and the pane. |
+| `orchestra.mjs` | The portable CLI and MCP server for every other host. |
+| `runtime/` | The code the mod and the MCP server share: how each CLI is launched and read (`providers.ts`), the router (`router.ts`), refusal parsing and lean rules (`text.ts`), claims, runs and the board (`workspace.mjs`), and the web panel (`web/`). |
+| `skills/skill/SKILL.md` | The skill: efficiency and orchestration rules. |
+| `install-orchestra.sh` | Registers the MCP server in a host (`codex`, `agy`, `copilot`, `gemini`, `qwen`, `claude`, `opencode`, `junie`, `kimi`). |
 | `install-skill.sh` | Copies the skill into the skill folders of the agents installed on your machine. |
-| `hooks/register.test.ts` | The mod's tests, run with `claude plugin test`. |
+| `MASTER-PROMPT.md` · `PROMPT-MAESTRO.md` | The master prompt, in English and in Spanish. It detects your agents, asks about your plans, and builds or upgrades orchestra. |
+| `PORTABLE.md` | Setup and routing guide for the MCP server (in Spanish). |
+| `QUOTAS.md` | Where each CLI's usage and limits are read from (in Spanish). |
+| `CHANGELOG.md` | What changed in each version. |
+| `hooks/register.test.ts`, `runtime/*.test.mjs` | The tests. |
 
 ### How it works
 
-1. **Routing by judgment, not by a fixed recipe.** Every session, the mod reads the models each CLI offers your account *right now*. It hands them to the main chat with their descriptions, context windows and effort levels. For each part, the chat weighs:
-   - the kind of work;
-   - how hard it is;
-   - how much context it needs;
-   - whether it needs the chat's own tools;
-   - cost: free models first, then other plans' quotas, then your Claude Code limits last.
+1. **Routing by judgment, not by a fixed recipe.** Every session, orchestra reads the models each CLI offers your account *right now*, with their context windows, effort levels, quotas and recent refusals. For each part of a task it weighs:
+   - the kind of work (implementation, review, research, documentation, design)
+   - how hard it is
+   - how much context it needs
+   - whether it needs the chat's own tools
+   - cost: free models first, then other plans' quotas, then your Claude limits last
 
-   **If you name a model, that model is used.**
-2. **External agents in the background.** The `delegate` tool runs Codex, AGY, OpenCode, Copilot or Kimi on a self-contained task. It claims the agent's files and follows its activity live. When the agent finishes, its report goes to `.orchestra/reports/`. Optionally, a *different* model reviews the work.
-3. **Coordination.** The agents share three things:
-   - a board (the `board` tool, plus `.orchestra/BOARD.md` for external agents), where they message each other or a whole group;
-   - a guard that stops two agents from editing the same file at once;
-   - a record of who edits, reads or audits each file, and which functions they touch.
-4. **Haiku relay.** Haiku condenses long notes and reports before they reach other agents or the main chat. If Haiku would drop a path or an identifier, the original goes through instead.
-5. **Lean mode, on by default.** The chat, the Claude subagents and the external agents all get efficiency rules: answer first with no filler, make the smallest complete change, read only what is needed, keep reports to a few lines. `/orchestra lean off` turns it off.
-6. **One pane** (`/orchestra`), the same in the CLI and the desktop app. From top to bottom:
-   - **Usage:** what is used and what is left of the 5-hour and weekly limits, when each resets, and the chat's context.
-   - **Orchestra:** groups, then one collapsible row per provider. Each agent shows its model, effort, context %, task, the files it edits and reads, and the functions it touches.
-   - **Files:** who does what on each file.
-   - **Working together:** who talks to whom, and who waits on whom.
-   - **Agent:** one agent's card and its conversation.
-   - **Message the team:** a box to write to an agent or a group yourself.
-   - **Haiku relay:** a switch to turn it on or off.
+   If you name a model or an effort, that one is used, as long as the CLI offers it. The `route` action recommends a model without launching anything, and a small task stays in the host you are using.
+2. **External agents in the background.** `delegate` runs Codex, AGY, OpenCode, Copilot, Kimi, Junie, Gemini CLI or Qwen Code on a self-contained task. It claims the files the agent will edit and follows its activity live. When the agent finishes, its report goes to `.orchestra/reports/`. A *different* model can review the work.
+3. **Coordination.** The agents share:
+   - a board (the `board` tool, and `.orchestra/BOARD.md` for agents that read files), where they write to each other or to a whole group
+   - a guard that stops two agents from editing the same file at once
+   - a record of who edits, reads or audits each file, and which functions they touch
+4. **Refusals and quotas.** When an account refuses a model (plan, credits, usage limit), orchestra marks it and stops offering it until the reset the CLI named. If you allowed it, or orchestra picked the model itself, the task retries once on another model of the same CLI.
+5. **Haiku relay** (Claude Code mod). Haiku condenses long notes and reports before they reach other agents or the main chat. If Haiku would drop a path, an identifier or a number, the original goes through instead.
+6. **Lean mode, on by default.** The chat and every agent get efficiency rules: answer first with no filler, make the smallest complete change, read only what is needed, keep reports to a few lines. `/orchestra lean off` turns it off in Claude Code.
+7. **The pane.** In Claude Code, `/orchestra` opens a pane with usage and limits, agents by group and provider, files, who works with whom, each agent's card and a box to message the team. In other hosts, `node orchestra.mjs panel --watch` shows the same data in the terminal, and the `ui` tool opens it in the browser.
+
+### Which agent for what
+
+| CLI | Good for | Notes |
+|---|---|---|
+| `claude` | Hard work, architecture, final integration | Spends your Claude limits, so it goes last on cost. |
+| `codex` | Implementation from a clear spec | Lists the newest model of each line. `fast` is Codex only. |
+| `agy` (Antigravity) | Reading, long logs, quick answers, Claude and Gemini on the Antigravity quota | 1M context on Gemini models. |
+| `opencode` | Drafts, plans, simple to medium tasks, first reviews | Models marked free cost nothing. |
+| `copilot` | Short tasks that need good logic | Always on auto: never give it a model or effort. |
+| `kimi` | Light tasks, K3 for long context | Some plans do not include Kimi Code. |
+| `junie` | Light, fast edits and focused fixes | No read-only mode, so never for reviews. A Lite-only account runs only `junie-lite`. |
+| `gemini`, `qwen` | Their configured default model | Declare how your install bills (`profile.billing`) before orchestra picks them by itself. |
 
 ### Requirements
 
-- **A recent Claude Code with mod support** (plugin hooks modules). Tested on 2.1.318.
-- **Optional:** any of these CLIs, signed in by you: `codex`, `agy` (Antigravity), `opencode`, `copilot`, `kimi`. The mod ignores the ones you don't have, and it works with Claude alone.
+- **Claude Code mod:** a recent Claude Code with mod support (plugin hooks modules). Tested on 2.1.318.
+- **MCP server and CLI:** Node 22.18+ or Node 24. Python 3 is optional, for reading usage screens.
+- **Optional:** any of `codex`, `agy`, `opencode`, `copilot`, `kimi`, `junie`, `gemini`, `qwen`, signed in by you. orchestra ignores the ones you don't have, and it works with Claude alone.
+
+Check what this machine has:
+
+```bash
+node orchestra.mjs doctor
+```
 
 ### Install in Claude Code
 
@@ -78,7 +103,7 @@ Restart Claude Code. The pane opens by itself with each session. In a terminal n
 
 - `/orchestra` reopens the pane.
 - `/orchestra lean on|off` turns lean mode on or off.
-- The skill `orchestra:skill` ships inside the plugin, and Claude loads it when needed. You never have to invoke it.
+- The skill `orchestra:skill` ships inside the plugin, and Claude loads it when needed.
 
 To update:
 
@@ -90,72 +115,83 @@ claude plugin marketplace update orchestra
 claude plugin update orchestra@orchestra
 ```
 
-### Not using Claude Code? (Codex, Copilot, Gemini, OpenCode, Kimi, Cursor…)
+### Install in other agents (MCP)
 
-**The mod runs only in Claude Code,** because it is built on Claude Code's plugin API: the pane, the hooks and the tools. **The skill works in any agent that reads `SKILL.md` files.** Without the mod you get no pane, file guard, board or relay. You still get:
+Clone the repository, then register the server in each host you use:
 
-- short answers and minimal, complete code;
-- judgment on which model and effort to use;
-- lean briefs;
-- review by a different model, where the agent can run subagents of its own.
+```bash
+git clone https://github.com/TheAlejo160/orchestra
+sh orchestra/install-orchestra.sh codex
+sh orchestra/install-orchestra.sh agy /path/to/project
+```
 
-To install the skill into the agents you have:
+| Host | What the installer does |
+|---|---|
+| `codex` | Runs `codex mcp add` and adds a `SessionStart` hook. Open `/hooks` in Codex once to trust it. New sessions then show **Orchestra activo · Codex** and start with the routing rules. Without a project, it follows each session's folder. |
+| `agy`, `copilot` | Runs the CLI's own `mcp add`, in your user config. |
+| `gemini`, `qwen` | Runs `mcp add --scope project`. |
+| `claude` | Registers the MCP server locally, if you want it instead of the mod. |
+| `opencode`, `junie`, `kimi` | Prints the config entry to paste: `opencode.json` for OpenCode, `.junie/mcp/mcp.json` for Junie. |
+
+Restart the host after registering. For Cursor or any other MCP client, register the command `node` with the arguments `/absolute/path/orchestra.mjs mcp --cwd /path/to/project`. If the `node` on your PATH is too old, set `ORCHESTRA_NODE=/path/to/node` when you run the installer.
+
+The server offers these tools: `doctor`, `route`, `panel`, `ui`, `board`, `delegate`, `chat`, `stop`, `report` and `feedback`. Writes need `write: true` and the list of files, which orchestra claims for the run. After you check a report, send `feedback` with `accepted` or `rejected`, so the router learns which models work for you. The [portable guide](PORTABLE.md) covers profiles, prices and the terminal commands.
+
+### Skill only
+
+If an agent loads skills but you don't want the MCP server, install just the rules:
 
 ```bash
 git clone https://github.com/TheAlejo160/orchestra && sh orchestra/install-skill.sh
 ```
 
-The script only copies `skills/skill/SKILL.md`, into these folders for the CLIs it finds:
+The script only copies `skills/skill/SKILL.md`, into the folders of the CLIs it finds:
 
 | Agent | Personal skills folder |
 |---|---|
 | Claude Code (the skill only, without the mod) | `~/.claude/skills/` |
-| OpenAI Codex | `~/.codex/skills/` and `~/.agents/skills/` |
-| GitHub Copilot CLI | `~/.copilot/skills/` and `~/.agents/skills/` |
+| OpenAI Codex | `~/.codex/skills/` |
+| GitHub Copilot CLI | `~/.copilot/skills/` |
 | Gemini CLI / Antigravity | `~/.gemini/skills/` |
 | OpenCode | `~/.config/opencode/skills/` |
 | Kimi Code | `~/.kimi-code/skills/` |
+| Junie | `~/.junie/skills/` |
+| Qwen Code | `~/.qwen/skills/` |
+| Agents that read the shared folder | `~/.agents/skills/` (always written) |
 | Cursor and others | Copy it by hand into the skills or rules folder your agent uses. |
 
 These folders can change between CLI versions. If the script doesn't find yours, check that CLI's docs.
 
 ### The master prompt
 
-[`MASTER-PROMPT.md`](MASTER-PROMPT.md) (English) and [`PROMPT-MAESTRO.md`](PROMPT-MAESTRO.md) (Spanish) are the same prompt, written for Claude Code. It does two things:
-
-- **Without the mod:** it builds the mod from scratch.
-- **With the mod:** it compares it with the spec and proposes upgrades.
-
-Either way, it first detects the agents you have installed, including Cursor, Z.ai/GLM, Qwen and others. From each CLI's own `--help` and a test run, without inventing flags, it works out how to run it without prompts. Then it asks about your plan for each agent and the order to spend quotas in, and saves your answers to a config file you can edit later. Paste it as the first message of a new session.
+[`MASTER-PROMPT.md`](MASTER-PROMPT.md) (English) and [`PROMPT-MAESTRO.md`](PROMPT-MAESTRO.md) (Spanish) are the same prompt, written for Claude Code. Without orchestra, it builds it from scratch. With orchestra, it compares it with the spec and proposes upgrades. Either way, it first detects the agents you have, works out from each CLI's own `--help` and a test run how to run it without prompts (without inventing flags), and asks about your plan for each agent and the order to spend quotas in. Paste it as the first message of a new session.
 
 ### Security
 
-- **The mod never asks for, reads or stores credentials.** Each CLI uses the session you signed in yourself.
-- **External agents in write mode can edit your project.** Use `write: false` for reviews and surveys. Each CLI has its own sandbox; Antigravity's keeps commands inside the project.
-- **The file guard covers edits by Claude subagents only.** External CLIs edit outside it, so the mod claims the files they touch as it sees them, to warn the other agents off.
-- **`.orchestra/`**, which holds the reports and the board, has its own `.gitignore` and stays out of your commits.
+- **orchestra never asks for, reads or stores credentials.** Each CLI uses the session you signed in yourself.
+- **External agents in write mode can edit your project.** Use `write: false` for reviews and surveys. Each CLI keeps its own sandbox, and Antigravity's keeps commands inside the project. Junie cannot enforce read-only, so orchestra refuses read-only tasks for it. Kimi's read-only rests on its prompt, and the MCP server leaves it out of read-only work.
+- **The Claude Code file guard covers edits by Claude subagents.** External CLIs edit outside it, so orchestra claims the files you give them, and the ones it sees them touch, to warn the other agents off. Claims reject paths outside the project.
+- **`.orchestra/`** holds the reports, the board and the claims. It has its own `.gitignore` and stays out of your commits.
 - **The Haiku relay sends long notes to Haiku,** on your Claude account, to condense them. You can turn it off in the pane.
+- **The web panel listens on localhost only.**
 - **This repository contains no one's personal data:** no paths, no accounts, no usage reports.
 
 ### Development
 
 ```bash
 claude plugin validate .
-```
-
-```bash
 claude plugin test .
+node --test runtime/*.test.mjs
 ```
 
-To add a provider, write five pieces:
+To add a provider, add to `runtime/providers.ts` and `runtime/discovery.mjs`:
 
-- a model loader;
-- the `argv` that launches it;
-- a reader for its JSON output;
-- its account-refusal patterns;
-- a cost note.
+- how it lists its models
+- the `argv` that launches it, read-only and with writes
+- a reader for its JSON output, checked against a real run
+- its account-refusal patterns, if they differ from the shared ones in `runtime/text.ts`
 
-Copy the pattern of an existing provider, add a test with a simulated process, and open a PR.
+Then add a test with a simulated process (never one that needs the real CLI), and open a PR.
 
 ### License
 
@@ -167,12 +203,17 @@ MIT. See [LICENSE](LICENSE).
 
 **Un equipo de agentes de IA que trabaja como un ingeniero senior que no desperdicia nada.**
 
-orchestra es un mod (plugin) para [Claude Code](https://claude.com/claude-code). Reparte cada parte de una tarea al modelo que mejor la hace, empezando por el más barato. Puede usar subagentes de Claude o los agentes de otras CLIs que tengas instaladas: Codex, Antigravity/Gemini, OpenCode, GitHub Copilot o Kimi. Hace que esos agentes se coordinen sin pisarse y te lo muestra todo en un panel.
+orchestra reparte cada parte de una tarea al modelo que mejor la hace, empezando por el más barato, y hace que los agentes trabajen juntos sin pisarse. Funciona con todas las IA de código que tengas instaladas: Claude Code, Codex, Antigravity (Gemini), GitHub Copilot, OpenCode, Kimi, Junie, Gemini CLI, Qwen Code y cualquier otro agente que hable MCP o lea skills.
 
-Lo acompañan dos cosas:
+Lo puedes usar de tres formas, y las tres comparten el mismo reparto, el mismo tablero y el mismo control de archivos:
 
-- **La skill `orchestra`**, que es su modo eficiencia. Funciona también en Codex, Copilot, Gemini, OpenCode y Kimi.
-- **Un prompt maestro**, que construye o mejora el mod en tu equipo según los agentes que tengas.
+| Forma | Para | Qué obtienes |
+|---|---|---|
+| **Mod de Claude Code** | Claude Code | Todo: el panel en vivo, subagentes de Claude, agentes externos en segundo plano, el tablero, el guard de archivos, el relay con Haiku y el modo lean. |
+| **Servidor MCP** | Codex, Antigravity, Copilot, Gemini CLI, Qwen Code, Junie, OpenCode, Kimi, Cursor y cualquier cliente MCP | El mismo reparto, tablero, reserva de archivos, cuotas y agentes externos, como herramientas MCP, más un panel en la terminal y otro web local. |
+| **Skill** | Cualquier agente que cargue `SKILL.md` | Las reglas de eficiencia: respuestas cortas, código mínimo y completo, criterio para elegir modelo, encargos cortos. |
+
+Si dos hosts trabajan en la misma carpeta (por ejemplo Claude Code y Codex), ven el mismo tablero, los mismos informes y las mismas reservas en `.orchestra/`.
 
 ---
 
@@ -180,48 +221,62 @@ Lo acompañan dos cosas:
 
 | Archivo | Qué es |
 |---|---|
-| `hooks/register.tsx` | El mod: reparto de trabajo, herramienta `delegate`, tablero, guard de archivos, relay con Haiku, modo lean y panel. |
-| `skills/skill/SKILL.md` | La skill: reglas de eficiencia y de orquestación (respuestas cortas, código mínimo y completo, criterio para elegir modelos, encargos cortos). |
-| `PROMPT-MAESTRO.md` · `MASTER-PROMPT.md` | El prompt maestro, en español y en inglés, para pegar en Claude Code. Detecta tus agentes, te pregunta por tus planes y construye o mejora el mod. |
+| `hooks/register.tsx` | El mod de Claude Code: reparto, herramienta `delegate`, tablero, guard de archivos, relay con Haiku, modo lean y panel. |
+| `orchestra.mjs` | La CLI portátil y el servidor MCP para los demás hosts. |
+| `runtime/` | El código que comparten el mod y el servidor MCP: cómo se lanza y se lee cada CLI (`providers.ts`), el router (`router.ts`), la lectura de rechazos y las reglas lean (`text.ts`), las reservas, los runs y el tablero (`workspace.mjs`), y el panel web (`web/`). |
+| `skills/skill/SKILL.md` | La skill: reglas de eficiencia y de orquestación. |
+| `install-orchestra.sh` | Registra el servidor MCP en un host (`codex`, `agy`, `copilot`, `gemini`, `qwen`, `claude`, `opencode`, `junie`, `kimi`). |
 | `install-skill.sh` | Copia la skill en las carpetas de los agentes que tengas instalados. |
-| `hooks/register.test.ts` | Tests del mod (`claude plugin test`). |
+| `PROMPT-MAESTRO.md` · `MASTER-PROMPT.md` | El prompt maestro, en español y en inglés. Detecta tus agentes, te pregunta por tus planes y construye o mejora orchestra. |
+| `PORTABLE.md` | Guía de instalación y enrutado del servidor MCP. |
+| `QUOTAS.md` | De dónde se lee el uso y los límites de cada CLI. |
+| `CHANGELOG.md` | Qué cambió en cada versión. |
+| `hooks/register.test.ts`, `runtime/*.test.mjs` | Los tests. |
 
 ### Cómo funciona
 
-1. **Reparto con criterio, sin recetas fijas.** En cada sesión el mod lee los modelos que cada CLI ofrece *ahora* en tu cuenta y se los da al chat principal, cada uno con su descripción, su ventana de contexto y sus niveles de esfuerzo. Para cada parte, el chat elige el modelo según cinco cosas:
-   - el tipo de trabajo;
-   - la dificultad;
-   - el contexto que necesita;
-   - si hacen falta las herramientas del chat;
-   - el coste: lo gratis primero, luego las cuotas de otros planes y al final tus límites de Claude Code.
+1. **Reparto con criterio, sin recetas fijas.** En cada sesión, orchestra lee los modelos que cada CLI ofrece *ahora* en tu cuenta, con su ventana de contexto, sus niveles de esfuerzo, su cuota y sus rechazos recientes. Para cada parte de la tarea mira:
+   - el tipo de trabajo (implementación, revisión, investigación, documentación, diseño)
+   - la dificultad
+   - el contexto que necesita
+   - si hacen falta las herramientas del chat
+   - el coste: lo gratis primero, luego las cuotas de otros planes y al final tus límites de Claude
 
-   **Si tú nombras un modelo, se usa ese.**
-2. **Agentes externos en segundo plano.** La herramienta `delegate` lanza Codex, AGY, OpenCode, Copilot o Kimi con una tarea autocontenida, les reserva sus archivos y sigue su actividad en vivo. Al terminar, el agente deja un informe en `.orchestra/reports/`. Opcionalmente, un modelo *distinto* revisa su trabajo.
-3. **Coordinación:**
-   - Un tablero compartido (`board`, y `.orchestra/BOARD.md` para los agentes externos) donde los agentes se escriben entre sí o a un grupo.
-   - Un guard que impide que dos agentes editen el mismo archivo a la vez.
-   - Un registro de quién edita, lee o audita cada archivo, y qué funciones toca.
-4. **Relay con Haiku.** Las notas largas y los informes se condensan con Haiku antes de llegar a otros agentes o al chat principal. Si Haiku pierde una ruta o un identificador, pasa el original.
-5. **Modo lean (activo por defecto).** El chat, los subagentes de Claude y los agentes externos reciben reglas de eficiencia:
-   - respuesta primero, sin relleno;
-   - el cambio más pequeño que funcione completo;
-   - leer solo lo necesario;
-   - informes de pocas líneas.
+   Si tú nombras un modelo o un esfuerzo, se usa ese, siempre que la CLI lo ofrezca. La acción `route` recomienda un modelo sin lanzar nada, y una tarea pequeña se queda en el host que estás usando.
+2. **Agentes externos en segundo plano.** `delegate` lanza Codex, AGY, OpenCode, Copilot, Kimi, Junie, Gemini CLI o Qwen Code con una tarea autocontenida, reserva los archivos que va a editar y sigue su actividad en vivo. Al terminar, el agente deja un informe en `.orchestra/reports/`. Un modelo *distinto* puede revisar su trabajo.
+3. **Coordinación.** Los agentes comparten:
+   - un tablero (la herramienta `board`, y `.orchestra/BOARD.md` para los agentes que leen archivos), donde se escriben entre sí o a un grupo
+   - un guard que impide que dos agentes editen el mismo archivo a la vez
+   - un registro de quién edita, lee o audita cada archivo, y qué funciones toca
+4. **Rechazos y cuotas.** Cuando una cuenta rechaza un modelo (plan, créditos, límite de uso), orchestra lo marca y deja de ofrecerlo hasta la hora de reinicio que dijo la CLI. Si lo permitiste, o si orchestra eligió el modelo, la tarea se reintenta una vez con otro modelo de la misma CLI.
+5. **Relay con Haiku** (mod de Claude Code). Haiku condensa las notas largas y los informes antes de que lleguen a otros agentes o al chat principal. Si Haiku pierde una ruta, un identificador o un número, pasa el original.
+6. **Modo lean, activo por defecto.** El chat y todos los agentes reciben reglas de eficiencia: respuesta primero y sin relleno, el cambio más pequeño que funcione completo, leer solo lo necesario, informes de pocas líneas. En Claude Code se apaga con `/orchestra lean off`.
+7. **El panel.** En Claude Code, `/orchestra` abre un panel con el uso y los límites, los agentes por grupo y proveedor, los archivos, quién trabaja con quién, la ficha de cada agente y un campo para escribirle al equipo. En los demás hosts, `node orchestra.mjs panel --watch` muestra lo mismo en la terminal, y la herramienta `ui` lo abre en el navegador.
 
-   Se apaga con `/orchestra lean off`.
-6. **Un panel** (`/orchestra`), igual en la CLI y en la app de escritorio:
-   - **Usage**: lo usado y lo que queda de los límites de 5 h y semanal, la hora de reinicio, y el contexto del chat.
-   - **Orchestra**: grupos y, por cada proveedor, una línea plegable con sus agentes (modelo, esfuerzo, `ctx` en %, tarea, archivos que edita y lee, y las funciones que toca).
-   - **Files**: qué hace cada agente en cada archivo.
-   - **Working together**: quién habla con quién y quién espera a quién.
-   - **Agent**: la ficha de un agente y su conversación.
-   - **Message the team**: un campo para escribir tú a un agente o a un grupo.
-   - **Haiku relay**: encenderlo o apagarlo.
+### Qué agente para qué
+
+| CLI | Sirve para | Notas |
+|---|---|---|
+| `claude` | Trabajo difícil, arquitectura, integración final | Gasta tus límites de Claude, así que va al final por coste. |
+| `codex` | Implementación con una especificación clara | Lista el modelo más nuevo de cada línea. `fast` solo existe en Codex. |
+| `agy` (Antigravity) | Lectura, logs largos, respuestas rápidas, Claude y Gemini con la cuota de Antigravity | 1M de contexto en los modelos Gemini. |
+| `opencode` | Borradores, planes, tareas simples o medianas, primeras revisiones | Los modelos marcados como gratis no cuestan nada. |
+| `copilot` | Tareas cortas que necesitan buena lógica | Siempre en automático: nunca le pases modelo ni esfuerzo. |
+| `kimi` | Tareas ligeras, K3 para contexto largo | Algunos planes no incluyen Kimi Code. |
+| `junie` | Ediciones ligeras y rápidas, arreglos puntuales | No tiene modo solo lectura, así que nunca para revisiones. Una cuenta Lite-only solo corre `junie-lite`. |
+| `gemini`, `qwen` | Su modelo configurado por defecto | Declara cómo factura tu instalación (`profile.billing`) para que orchestra los elija por su cuenta. |
 
 ### Requisitos
 
-- **Claude Code** reciente con soporte de mods (módulos de hooks de plugins). Probado en 2.1.318.
-- **Opcional:** cualquiera de estas CLIs, con la sesión iniciada por ti: `codex`, `agy` (Antigravity), `opencode`, `copilot`, `kimi`. Las que no tengas se ignoran; el mod funciona solo con Claude.
+- **Mod de Claude Code:** Claude Code reciente con soporte de mods (módulos de hooks de plugins). Probado en 2.1.318.
+- **Servidor MCP y CLI:** Node 22.18 o superior, o Node 24. Python 3 es opcional, para leer las pantallas de uso.
+- **Opcional:** cualquiera de `codex`, `agy`, `opencode`, `copilot`, `kimi`, `junie`, `gemini`, `qwen`, con la sesión iniciada por ti. Las que no tengas se ignoran, y orchestra funciona solo con Claude.
+
+Para ver qué hay en tu equipo:
+
+```bash
+node orchestra.mjs doctor
+```
 
 ### Instalación en Claude Code
 
@@ -244,8 +299,8 @@ O desde el prompt de Claude Code:
 Reinicia Claude Code. El panel se abre solo en cada sesión. En una terminal de menos de 144 columnas, Claude Code retiene los paneles que un plugin abre por su cuenta, así que el panel aparece con tu primer mensaje. Si lo cierras a mano, no vuelve a abrirse hasta que escribas `/orchestra`. Después:
 
 - `/orchestra` vuelve a abrir el panel.
-- `/orchestra lean on|off` enciende o apaga el modo eficiencia.
-- La skill `orchestra:skill` viene dentro del plugin y Claude la carga cuando hace falta; no tienes que invocarla.
+- `/orchestra lean on|off` enciende o apaga el modo lean.
+- La skill `orchestra:skill` viene dentro del plugin y Claude la carga cuando hace falta.
 
 Para actualizar:
 
@@ -257,64 +312,83 @@ claude plugin marketplace update orchestra
 claude plugin update orchestra@orchestra
 ```
 
-### ¿Y si no uso Claude Code? (Codex, Copilot, Gemini, OpenCode, Kimi, Cursor…)
+### Instalación en otros agentes (MCP)
 
-**El mod es solo para Claude Code**, porque se apoya en su API de plugins: panel, hooks y herramientas. **La skill funciona en cualquier agente que lea archivos `SKILL.md`.** Sin el mod no hay panel, ni guard de archivos, ni tablero, ni relay, pero sí:
+Clona el repositorio y registra el servidor en cada host que uses:
 
-- respuestas cortas y código mínimo y completo;
-- criterio para elegir modelo y esfuerzo;
-- encargos cortos;
-- revisión con otro modelo, cuando el agente puede lanzar subagentes propios.
+```bash
+git clone https://github.com/TheAlejo160/orchestra
+sh orchestra/install-orchestra.sh codex
+sh orchestra/install-orchestra.sh agy /ruta/al/proyecto
+```
 
-Para instalarla en los agentes que tengas:
+| Host | Qué hace el instalador |
+|---|---|
+| `codex` | Ejecuta `codex mcp add` y añade un hook `SessionStart`. Abre `/hooks` en Codex una vez para aprobarlo. Luego cada sesión nueva muestra **Orchestra activo · Codex** y arranca con las reglas de reparto. Sin proyecto, sigue la carpeta de cada sesión. |
+| `agy`, `copilot` | Ejecuta el `mcp add` de la propia CLI, en tu configuración de usuario. |
+| `gemini`, `qwen` | Ejecuta `mcp add --scope project`. |
+| `claude` | Registra el servidor MCP en local, si lo prefieres al mod. |
+| `opencode`, `junie`, `kimi` | Imprime la entrada de configuración para que la pegues: `opencode.json` en OpenCode, `.junie/mcp/mcp.json` en Junie. |
+
+Reinicia el host después de registrarlo. Para Cursor o cualquier otro cliente MCP, registra el comando `node` con los argumentos `/ruta/absoluta/orchestra.mjs mcp --cwd /ruta/al/proyecto`. Si el `node` de tu PATH es antiguo, indica otro con `ORCHESTRA_NODE=/ruta/a/node` al correr el instalador.
+
+El servidor ofrece estas herramientas: `doctor`, `route`, `panel`, `ui`, `board`, `delegate`, `chat`, `stop`, `report` y `feedback`. Para escribir hace falta `write: true` y la lista de archivos, que orchestra reserva para ese run. Cuando revises un informe, manda `feedback` con `accepted` o `rejected`, así el router aprende qué modelos te funcionan. La [guía portátil](PORTABLE.md) explica los perfiles, los precios y los comandos de terminal.
+
+### Solo la skill
+
+Si un agente carga skills pero no quieres el servidor MCP, instala solo las reglas:
 
 ```bash
 git clone https://github.com/TheAlejo160/orchestra && sh orchestra/install-skill.sh
 ```
 
-El script solo copia `skills/skill/SKILL.md` en estas carpetas, según qué CLIs encuentre:
+El script solo copia `skills/skill/SKILL.md` en las carpetas de las CLIs que encuentre:
 
 | Agente | Carpeta de skills personal |
 |---|---|
 | Claude Code (solo la skill, sin el mod) | `~/.claude/skills/` |
-| OpenAI Codex | `~/.codex/skills/` y `~/.agents/skills/` |
-| GitHub Copilot CLI | `~/.copilot/skills/` y `~/.agents/skills/` |
+| OpenAI Codex | `~/.codex/skills/` |
+| GitHub Copilot CLI | `~/.copilot/skills/` |
 | Gemini CLI / Antigravity | `~/.gemini/skills/` |
 | OpenCode | `~/.config/opencode/skills/` |
 | Kimi Code | `~/.kimi-code/skills/` |
-| Cursor y otros | Cópiala a mano a la carpeta de skills o reglas que use ese agente. |
+| Junie | `~/.junie/skills/` |
+| Qwen Code | `~/.qwen/skills/` |
+| Agentes que leen la carpeta compartida | `~/.agents/skills/` (se escribe siempre) |
+| Cursor y otros | Cópiala a mano en la carpeta de skills o reglas que use ese agente. |
 
-Las rutas pueden cambiar entre versiones de cada CLI; mira la documentación de la tuya si no la detecta.
+Las rutas pueden cambiar entre versiones de cada CLI. Si el script no detecta la tuya, revisa su documentación.
 
 ### El prompt maestro
 
-[`PROMPT-MAESTRO.md`](PROMPT-MAESTRO.md) (español) y [`MASTER-PROMPT.md`](MASTER-PROMPT.md) (inglés) son el mismo prompt, pensado para Claude Code. Sirve en dos situaciones:
-
-- **No tienes el mod:** lo construye desde cero.
-- **Ya lo tienes:** lo compara con la especificación y te propone qué mejorar.
-
-En los dos casos, primero detecta qué agentes hay instalados (incluidos Cursor, Z.ai/GLM, Qwen y otros) y, sin inventar flags, averigua cómo correrlos sin preguntas. Luego te pregunta qué plan tienes en cada uno y en qué orden gastar las cuotas, y guarda tus respuestas en un archivo de configuración editable. Pégalo como primer mensaje de una sesión nueva.
+[`PROMPT-MAESTRO.md`](PROMPT-MAESTRO.md) (español) y [`MASTER-PROMPT.md`](MASTER-PROMPT.md) (inglés) son el mismo prompt, pensado para Claude Code. Si no tienes orchestra, lo construye desde cero. Si ya lo tienes, lo compara con la especificación y te propone qué mejorar. En los dos casos, primero detecta qué agentes tienes, averigua con el `--help` de cada CLI y una prueba cómo correrlo sin preguntas (sin inventar flags), y te pregunta qué plan tienes en cada uno y en qué orden gastar las cuotas. Pégalo como primer mensaje de una sesión nueva.
 
 ### Seguridad
 
-- **El mod nunca pide, lee ni guarda credenciales.** Cada CLI usa la sesión que ya iniciaste tú.
-- **Los agentes externos en modo escritura pueden editar tu proyecto.** Usa `write: false` para revisiones y estudios. Cada CLI tiene su propio sandbox, y el de Antigravity limita los comandos al proyecto.
-- **El guard de archivos solo controla las ediciones de los subagentes de Claude.** Las CLIs externas editan fuera de él, así que el mod reserva sobre la marcha los archivos que van tocando, para avisar a los demás.
-- **`.orchestra/`** (informes y tablero) lleva su propio `.gitignore` y no entra en tus commits.
+- **orchestra nunca pide, lee ni guarda credenciales.** Cada CLI usa la sesión que ya iniciaste tú.
+- **Los agentes externos en modo escritura pueden editar tu proyecto.** Usa `write: false` para revisiones y estudios. Cada CLI conserva su propio sandbox, y el de Antigravity limita los comandos al proyecto. Junie no puede garantizar solo lectura, así que orchestra le rechaza esas tareas. En Kimi, la solo lectura depende de su prompt, y el servidor MCP no le manda ese tipo de trabajo.
+- **El guard de archivos de Claude Code controla las ediciones de los subagentes de Claude.** Las CLIs externas editan fuera de él, así que orchestra reserva los archivos que les das, y los que va viendo que tocan, para avisar a los demás. Las reservas rechazan rutas fuera del proyecto.
+- **`.orchestra/`** guarda los informes, el tablero y las reservas. Lleva su propio `.gitignore` y no entra en tus commits.
 - **El relay con Haiku envía las notas largas a Haiku**, con tu cuenta de Claude, para condensarlas. Se apaga desde el panel.
+- **El panel web solo escucha en localhost.**
 - **El repositorio no contiene datos de nadie:** ni rutas, ni cuentas, ni informes de uso.
 
 ### Desarrollo
 
 ```bash
 claude plugin validate .
-```
-
-```bash
 claude plugin test .
+node --test runtime/*.test.mjs
 ```
 
-Para añadir un proveedor nuevo hacen falta cinco piezas: una función que lea sus modelos, el `argv` para lanzarlo, un lector de su salida JSON, los patrones de rechazo de cuenta y su nota de coste. Copia el patrón de uno existente, añade su test con un proceso simulado y abre un PR.
+Para añadir un proveedor, agrega en `runtime/providers.ts` y `runtime/discovery.mjs`:
+
+- cómo lista sus modelos
+- el `argv` que lo lanza, en solo lectura y con escritura
+- un lector de su salida JSON, comprobado con una ejecución real
+- sus patrones de rechazo de cuenta, si no coinciden con los compartidos de `runtime/text.ts`
+
+Luego añade un test con un proceso simulado (nunca uno que necesite la CLI real) y abre un PR.
 
 ### Licencia
 

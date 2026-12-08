@@ -1,4 +1,11 @@
 import { atom, read, update } from 'claude-code'
+import {
+  PROVIDER_NAMES, PROVIDER_ORDER, EXTERNAL, argvFor, codexModelRefused, readStreamLine,
+  autoModel, parseCodexModels, parseAgyModels, parseOpencodeModels, parseKimiModels, parseJunieModels,
+  CODEX_LIMITS, parseCodexLimits, parseCopilotQuota, PTY_USAGE, parseCodexStatus, parseAgyUsage, parseKimiUsage, type StreamFact,
+} from '../runtime/providers'
+import { chooseRoute, effortInName, newestPerLine, KINDS, TIERS, type RouteRequest } from '../runtime/router'
+import { REFUSAL_RE, ACCOUNT_WIDE_RE, kindOfRefusal, refusalKeys, resetIn, type BlockKind } from '../runtime/text'
 import type { EngineInterface, Register, RenderChildren } from 'claude-code'
 
 import type {
@@ -74,23 +81,25 @@ const PROTOCOL = `Team rules (other agents edit this project at the same time):
 // --- Lean mode: the efficiency rules every agent of the team follows, on by default -------------------
 
 /** For the orchestrator, added to this chat's system prompt in every session. */
-const LEAN_ORCHESTRATOR = `# Orchestra lean mode
-Work like a lazy senior engineer and talk like one: every token is paid for, by the person's limits or another plan's.
-- Answer first. Short sentences, no greeting, recap or closer, no filler. Code, commands, paths and errors exact.
-- Smallest complete change: reuse what the codebase has, then the standard library, then an installed dependency; no abstraction, option or "for later" code nobody asked for; finish every caller, test and fixture the change touches. New non-trivial logic gets one small test.
-- Orchestrate only when parts are truly independent; as few agents as the request needs; the cheapest model good enough for each part; effort set to the part.
-- Briefs to agents are lean: goal, owned files (absolute paths), constraints, done-check command; bullets, no prose, nothing the agent can read in the code itself.
-- Trust digests: open a full report only when the digest leaves a question. Never re-do an agent's work to check it; have a different model review it.
-- End a reply with one line: what was not verified, and any risk the person must know.
+const LEAN_ORCHESTRATOR = `# Orchestra lean & precision mode
+Be a precise specialist. Match the user's language, expertise, goals, and preferred level of detail.
+- Answer first and make the smallest complete change asked for. Skip filler and unrelated work; keep code, commands, paths, and errors exact.
+- Work efficiently: inspect only relevant context, avoid rereading unchanged files, and reuse the codebase before adding dependencies. Run focused checks proportionate to the change.
+- Stay accurate: don't invent APIs, CLI behavior, facts, or sources. Verify relevant changes and state material uncertainty or unverified scope.
+- For software, preserve the project's architecture and clean-code conventions, choose data structures for the task, and test behavior. Use OOP and abstractions when they improve the design; prefer simpler functions when they fit better.
+- For other domains, use methods, evidence, units, and language suited to the field and audience; don't invent claims or force software practices onto non-software work.
+- Delegate only bounded independent or specialized work, with concise briefs and the lowest-cost capable model. Use a different model for consequential review.
+- End with the outcome and only material verification gaps or risks.
 Before splitting work across agents, load the orchestra:skill skill: it is the long form of these rules.
 The person turns this off with /orchestra lean off.`
 
 /** For every subagent, Claude or external. */
-const LEAN_AGENT = `Lean rules (save tokens and the person's limits):
-- Read only what the task needs: search first, then read the lines that matter. Do not re-read files you already have.
-- Smallest complete change in your files: match the surrounding code; no refactors, renames, new dependencies or extra features outside the task; no comments that restate the code.
+const LEAN_AGENT = `Lean rules (precision & efficiency):
+- Search first; read only relevant context and revisit unchanged files only when new evidence requires it.
+- Complete your assigned scope without unrelated refactors, dependencies, or filler. Follow project conventions and the user's domain; in software, choose suitable data structures and use OOP only when it improves the design.
+- Verify with the smallest relevant checks. Don't invent behavior or hide uncertainty.
 - Board notes: one line, path:line instead of pasted code.
-- Report in at most 10 lines: what changed (files, functions), the check you ran and its result, what is left or risky. No narration of your process.`
+- Report in at most 8 lines: changed files/functions, checks and results, and material risks or gaps. No process narration.`
 
 const isLean = async ($: EngineInterface) => (await $.store.get('lean').catch(() => undefined)) !== false
 
@@ -139,7 +148,10 @@ const ROLE_OF: Record<OrchestraProvider, string> = {
   agy: 'reading and quick answers: repo surveys, long logs and docs (1M context), lookups, small edits; and Claude Opus/Sonnet and GPT-OSS on the Antigravity quota, the first place to run a Claude model',
   opencode: `plans and simple to medium integrations, drafts, boilerplate, first review passes; its models are free, so send volume here. Use ${DEEPSEEK_HINT} unless the task needs another`,
   copilot: 'light tasks that need good logic: a tricky function, a focused bug, a second opinion. Copilot always runs on auto: Copilot picks the model, so never name one or an effort. Every task spends premium requests, so send it short tasks, never volume',
-  kimi: 'light tasks that need good logic; K3 for complex long-context work. Some Kimi plans do not include Kimi Code; the mod marks the CLI refused when the account says so',
+  kimi: 'light tasks and K3 for complex long-context work; access depends on the plan',
+  junie: 'light, fast write tasks on junie-lite: small edits and focused fixes (no read-only mode); other listed models need a paid JetBrains plan, and a Lite-only refusal leaves only junie-lite',
+  gemini: 'Gemini CLI using its configured default; billing may depend on authentication',
+  qwen: 'Qwen Code using its configured default; billing may depend on authentication',
 }
 
 // The tiers a model is fit for, by its id; one model can serve two.
@@ -158,37 +170,43 @@ const CLAUDE_TIERS: Record<Tier, string[]> = { complex: ['opus', 'fable (only th
 
 // The person's call: agy never runs Gemini 3.8 Flash (any effort) by recommendation or fallback; Gemini 4 Hydrogen
 // is better, faster and costs about the same. An explicit request for Flash still runs.
-const NEVER_PICK: Partial<Record<OrchestraExternal, RegExp>> = { agy: /^gemini-3\.8-flash/ }
+const NEVER_PICK: Partial<Record<OrchestraProvider, RegExp>> = { agy: /^gemini-3\.8-flash/ }
 const neverPick = (m: OrchestraModel) => NEVER_PICK[m.provider]?.test(m.id) ?? false
 // What a refused model of that CLI falls back to first, in order.
 const FALLBACK_FIRST: Partial<Record<OrchestraExternal, string[]>> = {
   agy: ['gemini-4-hydrogen-high', 'gemini-4-hydrogen-xhigh', 'gemini-4-hydrogen-medium', 'gemini-4-hydrogen-low'],
+  // junie-lite runs on every Junie plan, Lite-only included.
+  junie: ['junie-lite'],
 }
 
 const tierLine = (all: OrchestraModel[], tier: Tier) => {
-  const external = all.filter(m => m.blocked === undefined && !neverPick(m) && TIER_MATCH[tier].test(m.id)).map(m => `${m.provider}:${m.id}`)
+  // Codex shows only the newest open model of each line; an older one stays reachable by its exact ID.
+  const open = all.filter(m => !m.stale && m.blocked === undefined && !neverPick(m))
+  const shown = [...newestPerLine(open.filter(m => m.provider === 'codex')), ...open.filter(m => m.provider !== 'codex')]
+  const external = shown.filter(m => TIER_MATCH[tier].test(m.id)).map(m => `${m.provider}:${m.id}`)
   return `- ${TIER_NAMES[tier]}: ${[...CLAUDE_TIERS[tier].map(a => `claude:${a}`), ...external].join(', ')}`
 }
 
 const modelList = (all: OrchestraModel[], provider: OrchestraExternal, now = 0) => {
   const mine = all.filter(m => m.provider === provider)
-  if (mine.length === 0) return 'not installed or not signed in on this machine; do not use it.'
-  const open = mine.filter(m => m.blocked === undefined && !neverPick(m))
+  if (mine.length === 0) return 'no verified catalog on this machine; check the CLI.'
+  const open = mine.filter(m => !m.stale && m.blocked === undefined && !neverPick(m))
   const shut = mine.filter(m => m.blocked !== undefined)
   const never = mine.filter(m => m.blocked === undefined && neverPick(m))
   // The reset is named only when it is near; a block days away is just "refused".
   const untilNote = (m: OrchestraModel) => (m.blockedUntil !== undefined && m.blockedUntil - now < 86_400_000 ? ` until ${clockAt(m.blockedUntil, now)}` : '')
+  if (open.length === 0 && shut.length === 0) return 'no fresh eligible catalog; run delegate action "route" for alternatives.'
   if (open.length === 0) return `unavailable on this account right now (${shut[0]?.blocked}${shut[0] ? untilNote(shut[0]) : ''}); do not use it.`
   // The CLI's own description, where it says more than the id, is what the orchestrator judges a model by.
   const about = (m: OrchestraModel) => (m.name && m.name.toLowerCase() !== m.id.toLowerCase() ? `, "${oneLine(m.name, 80)}"` : '')
-  const listed = open.map(m => `${m.id} (${Math.round(m.window / 1000)}k${m.efforts.length > 0 ? `; effort ${m.efforts.join('|')}` : ''}${about(m)})`).join(', ')
-  return `${listed}${shut.length > 0 ? `. Refused by this account, do not use: ${shut.map(m => `${m.id}${untilNote(m)}`).join(', ')}` : ''}${never.length > 0 ? `. The person ruled out, never pick: ${never.map(m => m.id).join(', ')}` : ''}`
+  const listed = open.slice(0, 12).map(m => `${m.id} (${m.window ? Math.round(m.window / 1000) + 'k' : 'context unknown'}${m.efforts.length > 0 ? `; effort ${m.efforts.join('|')}` : ''}${about(m)})`).join(', ')
+  return `${listed}${open.length > 12 ? ` (+${open.length - 12} listed)` : ''}${shut.length > 0 ? `. Refused by this account, do not use: ${shut.map(m => `${m.id}${untilNote(m)}`).join(', ')}` : ''}${never.length > 0 ? `. The person ruled out, never pick: ${never.map(m => m.id).join(', ')}` : ''}`
 }
 
 const routing = (all: OrchestraModel[], usage: string[], now: number) => `# Orchestra
-The person installed the orchestra mod and wants work split across models by role and difficulty, to save tokens and limits. When a request has two or more independent parts, act as the orchestrator: plan the parts, give each one disjoint files, and launch the agents in one message, in the background, then integrate and verify their work. Do a small single-step task yourself.
+The person installed the orchestra mod and wants work split across models by role and difficulty, to save tokens and limits. Delegate when an independent part benefits from another model or from parallel work. Give each writing agent disjoint files, then integrate and verify its work. Keep small tasks in this chat.
 
-How to pick: the kind of work picks the provider, its difficulty picks the tier, and inside the tier take the cheapest model that is good enough. The tiers list only models this machine's accounts accept.
+How to pick: the kind of work picks the provider, its difficulty picks the tier, and inside the tier take the cheapest model that is good enough. Model listings are discovery; account access can still be refused. Use delegate action "route" with a tier for a deterministic recommendation.
 
 What each provider is usually good for (a starting point for your judgment, not a rule):
 ${PROVIDER_ORDER.map(p => `- ${p}: ${ROLE_OF[p]}`).join('\n')}
@@ -199,8 +217,8 @@ ${usage.join('\n')}
 Tiers (provider:model):
 ${(['complex', 'medium', 'small'] as const).map(t => tierLine(all, t)).join('\n')}
 
-Cost: OpenCode is free; Copilot spends premium requests; Codex, agy and Kimi spend their own plans; Claude spends this chat's limits.
-Claude models, cheapest source first: agy:claude-opus-5-5-* and agy:claude-sonnet-5-5-* run on the Antigravity quota, so a self-contained task that needs Opus or Sonnet goes there first; use a Claude Code subagent (orchestra:*) when agy refuses it (its quota ran out, and the mod then marks it), or when the work needs this chat's own tools, skills or context. Push volume to free and other plans, keep the plan, the hard decisions and the final integration here, and always have a different provider review.
+Cost: Only OpenCode IDs marked free should be assumed free; Copilot spends premium requests; Codex, agy and Kimi spend their own plans; Claude spends this chat's limits.
+Claude models, cheapest source first: agy:claude-opus-5-5-* and agy:claude-sonnet-5-5-* run on the Antigravity quota, so a self-contained task that needs Opus or Sonnet goes there first; use a Claude Code subagent (orchestra:*) when agy refuses it (its quota ran out, and the mod then marks it), or when the work needs this chat's own tools, skills or context. Push volume to free and other plans, keep the plan, the hard decisions and the final integration here, and use a second provider for consequential reviews when it adds confidence.
 
 Claude subagents (Agent tool). Every Agent call sets \`model\` (an alias above; each runs the newest of its line) and \`effort\` to fit the part, overriding the role's default:
 ${ROLES.map(r => `- orchestra:${r.name} (default ${r.model}, effort ${r.effort}): ${r.description}`).join('\n')}
@@ -208,12 +226,15 @@ ${ROLES.map(r => `- orchestra:${r.name} (default ${r.model}, effort ${r.effort})
 - codex:codex-rescue (OpenAI Codex), when listed: a large self-contained implementation or a second debugging opinion.
 
 External CLI agents (mcp__orchestra__delegate): they run in the background, show in the orchestra pane, claim the files you give them, read the live board in .orchestra/BOARD.md, and leave a report in .orchestra/reports/ that comes back to you as a message. Set reportTo to whoever acts on the report and review to a different provider than the author. Models on this machine:
-- codex: ${modelList(all, 'codex', now)}. Only the newest generation of each line is listed: never ask for an older one. Effort medium or high by default, ultra only for the hardest work; fast: true doubles speed at higher usage.
-- agy: ${modelList(all, 'agy', now)}. Gemini 4 Argon for hard work, Gemini 4 Hydrogen (high by default) for the rest, never Gemini 3.8 Flash, Claude Opus/Sonnet here before a Claude Code subagent, GPT-OSS for cheap drafts; the id carries its effort.
+- codex: ${modelList([...newestPerLine(all.filter(m => m.provider === 'codex' && m.blocked === undefined)), ...newestPerLine(all.filter(m => m.provider === 'codex' && m.blocked !== undefined))], 'codex', now)}. The catalog summary shows the latest model per line. An exact advertised ID is allowed. Effort medium or high by default, ultra only for the hardest work; fast: true doubles speed at higher usage.
+- agy: ${modelList(all, 'agy', now)}. Gemini 4 Hydrogen low for small tasks. Neon, Argon and Carbon where available for higher tiers, Claude Opus/Sonnet here before a Claude Code subagent, GPT-OSS for cheap drafts; the id carries its effort.
 - opencode (pass the full id): ${modelList(all, 'opencode', now)}. Default and first pick: the DeepSeek free model. flint is slow.
 - copilot: always auto (Copilot picks the model from what the plan allows); do not pass model or effort.
 - kimi: ${modelList(all, 'kimi', now)}.
-- A model the account refuses (plan, credits, sign-in) is marked and left out for a while, and the agent retries once on another model of that CLI by itself. delegate action "probe" (with or without provider) re-checks which models answer, at the cost of one tiny prompt each.
+- junie: ${modelList(all, 'junie', now)}.
+- gemini: ${modelList(all, 'gemini', now)}.
+- qwen: ${modelList(all, 'qwen', now)}.
+- A model the account refuses (plan, credits, sign-in) is marked and left out for a while, and only an automatic route or an explicitly allowed fallback can try another model. delegate action "probe" re-checks one explicitly selected provider and model with one prompt.
 
 Choosing models (judge each part; there is no fixed recipe):
 - If the person names models, providers or an effort for the work, use exactly those, for exactly the parts they named; judge only the rest.
@@ -276,18 +297,7 @@ const clockAt = (ms: number, now: number) => {
   return at.toDateString() === new Date(now).toDateString() ? hm : `${['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][at.getDay()]} ${hm}`
 }
 
-const PROVIDER_NAMES: Record<OrchestraProvider, string> = {
-  claude: 'Claude',
-  codex: 'Codex',
-  agy: 'Gemini (AGY)',
-  opencode: 'OpenCode',
-  copilot: 'Copilot',
-  kimi: 'Kimi',
-}
-const PROVIDER_ORDER: OrchestraProvider[] = ['claude', 'codex', 'agy', 'opencode', 'copilot', 'kimi']
-const EXTERNAL = PROVIDER_ORDER.filter((p): p is OrchestraExternal => p !== 'claude')
-// The CLIs that take an effort flag; the others run at their configured default.
-const TAKES_EFFORT: OrchestraExternal[] = ['codex', 'agy', 'copilot']
+const TAKES_EFFORT: OrchestraExternal[] = ['codex', 'agy', 'junie']
 
 const until = (ms: number) => {
   const m = Math.max(0, Math.round(ms / 60_000))
@@ -334,12 +344,12 @@ const setDoing = ($: EngineInterface, id: string, doing: string) =>
 const RELAY_RULES = `You relay messages between coding agents from different vendors (Claude, Codex, Gemini, OpenCode, Copilot, Kimi). Rewrite the input as the shortest message that keeps every fact its reader needs: who must do what, decisions, and every file path, identifier, number, command and error text exactly as written. No greeting, no commentary, no headings. Answer with the message only.`
 
 // Paths and code identifiers a condensed message must still carry, or the original goes through.
-const MUST_KEEP = /(?:[\w.-]+\/)+[\w.-]+|`[^`]+`|\b[\w-]+\.(?:tsx?|jsx?|mjs|css|html|md|json|py|swift|go|rs|java|kt|ya?ml|toml|sh)\b/g
+const MUST_KEEP = /(?:[\w.-]+\/)+[\w.-]+|`[^`]+`|\b\d+(?:[.,]\d+)?%?|\b[\w-]+\.(?:tsx?|jsx?|mjs|css|html|md|json|py|swift|go|rs|java|kt|ya?ml|toml|sh)\b/g
 
 /** Condenses a long note or report with Haiku so every agent reads (and pays for) less; anything it would drop or any failure keeps the original. */
 const relay = async ($: EngineInterface, text: string, kind: 'note' | 'report') => {
   const plain = { text, relayed: false }
-  if (text.length <= (kind === 'note' ? 280 : 400) || !(await read($, relayState)).isOn) return plain
+  if (text.length <= (kind === 'note' ? 280 : 400) || text.length > 12_000 || !(await read($, relayState)).isOn) return plain
   const answer = await $.model
     .complete({
       model: 'haiku',
@@ -353,7 +363,7 @@ const relay = async ($: EngineInterface, text: string, kind: 'note' | 'report') 
   const out = answer?.isAnswered ? answer.text.trim() : ''
   if (out === '' || out.length >= text.length) return plain
   const lost = [...new Set(text.slice(0, 12_000).match(MUST_KEEP) ?? [])].filter(token => !out.includes(token.replace(/`/g, '')))
-  if (kind === 'note' && lost.length > 0) return plain
+  if (lost.length > 0) return plain
   await update($, relayState, r => ({ ...r, count: r.count + 1, saved: r.saved + text.length - out.length }))
   return { text: out, relayed: true }
 }
@@ -455,23 +465,6 @@ const releaseClaims = ($: EngineInterface, id: string) =>
 // Runs through a login shell so the CLIs resolve from the person's PATH even when the app started without it.
 const viaShell = (argv: string[]) => ['/bin/zsh', '-lc', 'exec "$0" "$@"', ...argv]
 
-/** "gpt-6.1-sol" → line "sol", version [6, 1]; ids without that shape are their own line. */
-const lineOf = (id: string) => {
-  const m = /^(.*?)-(\d+(?:\.\d+)*)-([a-z]+)$/.exec(id)
-  return m ? { line: `${m[1]}-${m[3]}`, version: (m[2] ?? '').split('.').map(Number) } : { line: id, version: [] }
-}
-const newer = (a: number[], b: number[]) => {
-  for (let i = 0; i < Math.max(a.length, b.length); i++) if ((a[i] ?? 0) !== (b[i] ?? 0)) return (a[i] ?? 0) > (b[i] ?? 0)
-  return false
-}
-
-/** Keeps the newest version of each model line, so gpt-5.6-sol and gpt-6-sol give way to gpt-6.1-sol. */
-const newestPerLine = <M extends { id: string }>(models: M[]) =>
-  models.filter(m => {
-    const mine = lineOf(m.id)
-    return !models.some(o => o !== m && lineOf(o.id).line === mine.line && newer(lineOf(o.id).version, mine.version))
-  })
-
 const loadCodexModels = async ($: EngineInterface): Promise<OrchestraModel[]> => {
   // `codex debug models` asks the CLI itself; models_cache.json is only what an older CLI last fetched.
   const { exitCode, stdout } = await $.process.run(
@@ -479,51 +472,13 @@ const loadCodexModels = async ($: EngineInterface): Promise<OrchestraModel[]> =>
     { timeoutMs: 30_000 },
   )
   if (exitCode !== 0) return []
-  type Raw = { slug: string; description?: string; context_window?: number; visibility?: string; supported_reasoning_levels?: { effort: string }[] }
-  const models = newestPerLine(((JSON.parse(stdout.slice(stdout.indexOf('{'))) as { models?: Raw[] }).models ?? []).filter(m => m.visibility === 'list').map(m => ({ ...m, id: m.slug })))
-  return models.map(m => ({
-    provider: 'codex' as const,
-    id: m.slug,
-    name: m.description ?? m.slug,
-    window: m.context_window ?? 272_000,
-    efforts: (m.supported_reasoning_levels ?? []).map(l => l.effort),
-  }))
+  return parseCodexModels(stdout)
 }
-
-const parseAgyModels = (stdout: string): OrchestraModel[] =>
-  stdout
-    .split('\n')
-    .map(line => line.split('\t').map(part => part.trim()))
-    // Its Claude and GPT-OSS models stay: they spend the Antigravity quota, not this chat's Claude Code limits.
-    .flatMap(([id, name, ...rest]) => (id && name && rest.length === 0 && /^[\w.-]+$/.test(id) ? [{ id, name }] : []))
-    .map(({ id, name }) => ({
-      provider: 'agy' as const,
-      id,
-      name,
-      window: /gemini/i.test(id) ? 1_000_000 : 200_000,
-      // Gemini ids carry their effort in the name; the rest take --effort.
-      efforts: /-(low|medium|high)$/.test(id) ? [] : ['low', 'medium', 'high', 'xhigh', 'max'],
-    }))
 
 const loadAgyModels = async ($: EngineInterface): Promise<OrchestraModel[]> => {
   const { exitCode, stdout } = await $.process.run(viaShell(['agy', 'models']), { timeoutMs: 30_000 })
   return exitCode === 0 ? parseAgyModels(stdout) : []
 }
-
-// `opencode models` prints provider/model ids; Copilot's ones go through the copilot provider, which knows the plan.
-const parseOpencodeModels = (stdout: string): OrchestraModel[] =>
-  stdout
-    .split('\n')
-    .map(line => line.trim())
-    .filter(id => /^[\w.-]+\/[\w.:-]+$/.test(id) && !id.startsWith('github-copilot/'))
-    .map(id => ({
-      provider: 'opencode' as const,
-      id,
-      name: (id.split('/')[1] ?? id).replace(/-free$/, ' (free)'),
-      // shortcut: the CLI does not report windows; 200k is a floor most of them clear.
-      window: 200_000,
-      efforts: [],
-    }))
 
 const loadOpencodeModels = async ($: EngineInterface): Promise<OrchestraModel[]> => {
   const { exitCode, stdout } = await $.process.run(viaShell(['opencode', 'models']), { timeoutMs: 30_000 })
@@ -535,25 +490,6 @@ const loadCopilotModels = async ($: EngineInterface): Promise<OrchestraModel[]> 
   const { exitCode } = await $.process.run(viaShell(['copilot', '--version']), { timeoutMs: 30_000 })
   return exitCode === 0 ? [{ provider: 'copilot', id: 'auto', name: 'Copilot picks the model', window: 200_000, efforts: [] }] : []
 }
-
-// Kimi keeps its models in ~/.kimi-code/config.toml as [models."<alias>"] tables.
-const parseKimiModels = (toml: string): OrchestraModel[] =>
-  toml
-    .split(/^\[models\."/m)
-    .slice(1)
-    .map(block => {
-      const field = (key: string) => new RegExp(`^${key}\\s*=\\s*(.+)$`, 'm').exec(block)?.[1]?.trim()
-      const id = block.slice(0, block.indexOf('"'))
-      return {
-        provider: 'kimi' as const,
-        id,
-        name: field('display_name')?.replace(/^"|"$/g, '') ?? id,
-        window: Number(field('max_context_size') ?? 262_144),
-        // kimi -p has no effort flag; it runs at the effort its config sets.
-        efforts: [],
-      }
-    })
-    .filter(m => m.id !== '')
 
 const loadKimiModels = async ($: EngineInterface): Promise<OrchestraModel[]> => {
   const { exitCode, stdout } = await $.process.run(
@@ -581,7 +517,6 @@ const countPremium = async ($: EngineInterface, n: number) => {
 
 /** Account refusals, by "provider" or "provider:model", kept across sessions until they lapse. */
 /** kind: limit (a usage window, lifts at its reset), credits (balance spent), refused (plan or sign-in); at: when it was seen. */
-type BlockKind = 'limit' | 'credits' | 'refused'
 type Block = { reason: string; until: number; kind?: BlockKind; at?: number }
 type Blocks = Record<string, Block>
 
@@ -612,155 +547,25 @@ const changeBlocks = ($: EngineInterface, change: (blocks: Blocks) => Blocks) =>
 /** The catalog with its blocks checked again now, so a lapsed one frees its model within the session. */
 const liveCatalog = async ($: EngineInterface) => applyBlocks(await read($, catalog), await readBlocks($), await $.clock.now())
 
-// The line of a failed run that says the account refused it.
-const REFUSAL =
-  /not available|unavailable|no-route|subscription|auth_error|unauthori[sz]ed|forbidden|\b40[13]\b|not logged in|log ?in required|credits|exhausted|quota|rate.?limit|usage limit|too many requests|\b429\b|\blimit\b.*\breset/i
-// Refusals that cover the whole account rather than the one model. A plan's usage limit (Codex: "You've hit your usage limit") covers every model on it.
-const ACCOUNT_WIDE = /subscription|auth_error|unauthori[sz]ed|\b401\b|not logged in|log ?in required|usage limit/i
-// Refusals that lift by themselves; the rest (plan, credits) last until the account changes or a probe sees the model answer.
-const TRANSIENT = /rate.?limit|quota|usage limit|too many requests|\b429\b|\blimit\b.*\breset|service unavailable|\b50[23]\b/i
-// A usage window comes first: Codex's limit message also mentions buying credits.
-const kindOf = (line: string): BlockKind =>
-  TRANSIENT.test(line) ? 'limit' : /credit|balance|billing|payment/i.test(line) ? 'credits' : 'refused'
-
-/**
- * The reset a refusal names, as ms: "try again at 4:06 AM", "resets 2:40am", "try again in 3h 20m",
- * "retry after 30 seconds", or an ISO time. A bare clock time is its next occurrence in local time.
- */
-const resetIn = (text: string, now: number) => {
-  const iso = /\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d(?:\.\d+)?)?(?:Z|[+-]\d\d:?\d\d)?/i.exec(text)
-  if (iso && !Number.isNaN(Date.parse(iso[0])) && Date.parse(iso[0]) > now) return Date.parse(iso[0])
-  const clock = /(?:again at|resets?(?: at)?|until|after)\s+(\d{1,2})(?::(\d\d))?\s*([ap])\.?m\b|(?:again at|resets?(?: at)?|until)\s+(\d{1,2}):(\d\d)\b/i.exec(text)
-  if (clock) {
-    const pm = clock[3]?.toLowerCase()
-    const hour = Number(clock[1] ?? clock[4]) % (pm ? 12 : 24) + (pm === 'p' ? 12 : 0)
-    const at = new Date(now)
-    at.setHours(hour, Number(clock[2] ?? clock[5] ?? 0), 0, 0)
-    return at.getTime() > now ? at.getTime() : at.getTime() + 86_400_000
-  }
-  const rel = /(?:in|after)\s+((?:\d+\s*(?:days?|d|hours?|hrs?|h|minutes?|mins?|m|seconds?|secs?|s)\b[\s,and]*)+)/i.exec(text)
-  if (rel?.[1]) {
-    const unit: Record<string, number> = { d: 86_400_000, h: 3_600_000, m: 60_000, s: 1000 }
-    const ms = [...rel[1].matchAll(/(\d+)\s*([dhms])/gi)].reduce((sum, [, n, u]) => sum + Number(n) * (unit[(u ?? '').toLowerCase()] ?? 0), 0)
-    if (ms > 0) return now + ms
-  }
-  return undefined
-}
-
 /** Marks the model, or the whole CLI when the refusal is account-wide, so routing stops offering it until the reset it names. */
 const blockRefused = async ($: EngineInterface, provider: OrchestraExternal, model: string, text: string) => {
-  const line = text.split(/\n|; /).find(l => REFUSAL.test(l))
+  const line = text.split(/\n|; /).find(l => REFUSAL_RE.test(l) || (provider === 'codex' && codexModelRefused(l)))
   if (line === undefined) return undefined
-  const wide = ACCOUNT_WIDE.test(line)
+  const wide = ACCOUNT_WIDE_RE.test(line) && !(provider === 'codex' && codexModelRefused(line)) && !(provider === 'junie' && /lite-only/i.test(line))
   // A refusal of the CLI's default model that says nothing about the account cannot tell which model to leave out.
   if (!wide && model === 'default') return undefined
   const now = await $.clock.now()
-  const kind = kindOf(line)
+  const kind = kindOfRefusal(line)
   const until = resetIn(line, now) ?? now + (kind === 'limit' ? 2 : 72) * 3_600_000
   const reason = oneLine(line.replace(/^(error:\s*)+/i, ''), 90)
-  await changeBlocks($, blocks => ({ ...blocks, [wide ? provider : `${provider}:${model}`]: { reason, until, kind, at: now } }))
+  const keys = refusalKeys(provider, model, line, wide, (await read($, catalog)).filter(m => m.provider === provider).map(m => m.id))
+  await changeBlocks($, blocks => ({ ...blocks, ...Object.fromEntries(keys.map(key => [key, { reason, until, kind, at: now }])) }))
   return wide ? ('provider' as const) : ('model' as const)
 }
 
 // --- Usage each CLI exposes -------------------------------------------------------------------------
 
 // Codex writes its plan's windows into every session log; the newest log that has them is the last reading.
-const CODEX_LIMITS = `setopt nullglob; for f in $HOME/.codex/sessions/*/*/*/rollout-*.jsonl(.om[1,30]); do l=$(grep '"rate_limits":{' "$f" | grep -v '"primary":null' | tail -1); [ -n "$l" ] && { print -r -- "$l"; exit 0 }; done; exit 1`
-
-const windowKind = (minutes: number) =>
-  minutes === 300 ? 'five_hour' : minutes === 10_080 ? 'seven_day' : minutes % 1440 === 0 ? `${minutes / 1440}d` : `${Math.round(minutes / 60)}h`
-
-const parseCodexLimits = (line: string, now: number): OrchestraQuota | undefined => {
-  const ev = JSON.parse(line) as { timestamp?: string; payload?: { rate_limits?: any }; rate_limits?: any }
-  const r = ev.payload?.rate_limits ?? ev.rate_limits
-  if (!r) return undefined
-  type W = { used_percent?: number; window_minutes?: number; resets_at?: number } | null
-  const win = (w: W) =>
-    w && typeof w.used_percent === 'number'
-      ? [{ kind: windowKind(w.window_minutes ?? 0), percentUsed: w.used_percent, ...(w.resets_at ? { resetsAt: new Date(w.resets_at * 1000).toISOString() } : {}) }]
-      : []
-  const c = r.credits
-  return {
-    windows: [...win(r.primary), ...win(r.secondary)],
-    ...(c?.unlimited ? { credits: 'unlimited credits' } : c?.has_credits ? { credits: `${c.balance} credits` } : {}),
-    ...(r.plan_type ? { plan: String(r.plan_type) } : {}),
-    source: '~/.codex/sessions (last Codex run)',
-    at: Date.parse(ev.timestamp ?? '') || now,
-  }
-}
-
-// shortcut: /copilot_internal/user is the endpoint GitHub's own editors read; undocumented, so a failure falls back to the mod's own count.
-const parseCopilotQuota = (json: string, now: number): OrchestraQuota | undefined => {
-  const d = JSON.parse(json) as { copilot_plan?: string; quota_reset_date_utc?: string; quota_reset_date?: string; quota_snapshots?: Record<string, any> }
-  const p = d.quota_snapshots?.premium_interactions
-  if (!p) return undefined
-  const reset = d.quota_reset_date_utc ?? d.quota_reset_date
-  return {
-    windows: p.unlimited ? [] : [{ kind: 'month', percentUsed: 100 - Number(p.percent_remaining ?? 100), ...(reset ? { resetsAt: new Date(reset).toISOString() } : {}) }],
-    credits: p.unlimited ? 'unlimited premium requests' : `${p.remaining}/${p.entitlement} premium requests left`,
-    ...(d.copilot_plan ? { plan: d.copilot_plan } : {}),
-    source: 'gh api /copilot_internal/user',
-    at: now,
-  }
-}
-
-// Runs a CLI's interactive screen in a hidden pseudo-terminal from the home folder, types its usage command, presses Enter
-// and prints the screen as plain text. Exit 3: the screen showed a prompt (update, folder trust, sign-in) where Enter would
-// do something else, so nothing was pressed. argv: ready-seconds command after-seconds cli args...
-const PTY_USAGE = String.raw`
-import os, pty, re, select, signal, sys, time, fcntl, termios, struct
-ready, text, after = float(sys.argv[1]), sys.argv[2], float(sys.argv[3])
-argv = sys.argv[4:]
-pid, fd = pty.fork()
-if pid == 0:
-    os.environ['TERM'] = 'xterm-256color'
-    os.execvp(argv[0], argv)
-fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack('HHHH', 50, 120, 0, 0))
-buf = b''
-def pump(most, quiet=None):
-    global buf
-    start = last = time.time()
-    while time.time() - start < most:
-        if quiet and time.time() - last > quiet and time.time() - start > 3:
-            return
-        r, _, _ = select.select([fd], [], [], 0.2)
-        if not r:
-            continue
-        try:
-            d = os.read(fd, 65536)
-        except OSError:
-            return
-        if not d:
-            return
-        buf += d
-        last = time.time()
-        if b'\x1b[6n' in d:
-            os.write(fd, b'\x1b[1;1R')
-def plain(b):
-    t = b.decode('utf-8', 'replace')
-    t = re.sub(r'\x1b\[[0-9;?<>=]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[()][A-Z0-9]|\x1b[=>78]', ' ', t)
-    return re.sub(r'\s+', ' ', re.sub(r'[\x00-\x1f\x7f]', ' ', t))
-def stop(code):
-    sys.stdout.flush()
-    try:
-        os.killpg(pid, signal.SIGKILL)
-    except OSError:
-        os.kill(pid, signal.SIGKILL)
-    os._exit(code)
-pump(ready, 2.5)
-m = re.search(r'update available|update now|updating|do you trust|trust this folder|confirm folder trust|sign in (?:to|with)|not logged in|log ?in required|press enter to continue', plain(buf), re.I)
-if m:
-    print('BLOCKED-PROMPT: ' + m.group(0))
-    stop(3)
-mark = len(buf)
-os.write(fd, text.encode())
-pump(1.5)
-os.write(fd, b'\r')
-pump(after, 3)
-print(plain(buf[mark:]))
-stop(0)
-`
-
 /** The screen text a CLI shows for its usage command, or why it could not be read. */
 const ptyUsage = async ($: EngineInterface, cli: string[], command: string, ready = 15, after = 10) => {
   const r = await $.process.run(
@@ -770,79 +575,6 @@ const ptyUsage = async ($: EngineInterface, cli: string[], command: string, read
   return r.exitCode === 0 ? { text: r.stdout } : { blocked: r.exitCode === 3 ? oneLine(r.stdout, 80) : `exit ${r.exitCode}` }
 }
 
-const MONTHS = ['jan', 'feb', 'mar', 'apr', 'may', 'jun', 'jul', 'aug', 'sep', 'oct', 'nov', 'dec']
-
-/** "4:06 AM" or "2:53 AM on 25 Nov" (Codex /status), as the next such local time. */
-const resetAt = (s: string, now: number) => {
-  const t = /(\d{1,2}):(\d\d)\s*(?:([ap])\.?m)?/i.exec(s)
-  if (!t) return undefined
-  const pm = t[3]?.toLowerCase()
-  const at = new Date(now)
-  const day = /on (\d{1,2}) ([a-z]{3})/i.exec(s)
-  if (day) at.setMonth(MONTHS.indexOf((day[2] ?? '').toLowerCase()), Number(day[1]))
-  at.setHours((Number(t[1]) % (pm ? 12 : 24)) + (pm === 'p' ? 12 : 0), Number(t[2]), 0, 0)
-  if (at.getTime() <= now) day ? at.setFullYear(at.getFullYear() + 1) : at.setDate(at.getDate() + 1)
-  return at.getTime()
-}
-
-/** "163h 8m" from now. */
-const refreshesIn = (s: string, now: number) => {
-  const unit: Record<string, number> = { d: 86_400_000, h: 3_600_000, m: 60_000, s: 1000 }
-  const ms = [...s.matchAll(/(\d+)\s*([dhms])/gi)].reduce((sum, [, n, u]) => sum + Number(n) * (unit[(u ?? '').toLowerCase()] ?? 0), 0)
-  return ms > 0 ? now + ms : undefined
-}
-
-const iso = (ms: number | undefined) => (ms === undefined ? {} : { resetsAt: new Date(ms).toISOString() })
-
-/** Codex /status: "5h limit: [...] 0% left (resets 4:06 AM)", "Weekly limit: [...] 74% left (resets 2:53 AM on 25 Nov)". */
-const parseCodexStatus = (text: string, now: number): OrchestraQuota | undefined => {
-  const windows = new Map<string, OrchestraLimit>()
-  for (const m of text.matchAll(/(5h|Weekly) limit:?\s*\[[^\]]*\]\s*(\d+(?:\.\d+)?)%\s*(left|used)?\s*\(resets ([^)]+)\)/gi)) {
-    const kind = /^5h$/i.test(m[1] ?? '') ? 'five_hour' : 'seven_day'
-    const pct = Number(m[2])
-    windows.set(kind, { kind, percentUsed: (m[3] ?? 'left').toLowerCase() === 'used' ? pct : 100 - pct, ...iso(resetAt(m[4] ?? '', now)) })
-  }
-  if (windows.size === 0) return undefined
-  const plan = /Account:\s*\S+\s*\(([^)]+)\)/.exec(text)?.[1]
-  return { windows: [...windows.values()], ...(plan ? { plan } : {}), source: 'codex /status', at: now }
-}
-
-// "CLAUDE AND GPT MODELS" reads "Claude and GPT models", "GEMINI 4 ARGON" "Gemini 4 Argon".
-const titleCase = (s: string) =>
-  s.split(' ').map(w => (/^(AND|MODELS)$/.test(w) ? w.toLowerCase() : /^(GPT|AI|OSS)$/.test(w) ? w : w.charAt(0) + w.slice(1).toLowerCase())).join(' ')
-
-/** Antigravity /usage: each group of models with its weekly and five-hour limit remaining, and the AI credits state. */
-const parseAgyUsage = (text: string, now: number): OrchestraQuota | undefined => {
-  const start = text.lastIndexOf('Models & Quota')
-  if (start < 0) return undefined
-  const body = text.slice(start)
-  const heads = [...body.matchAll(/\b((?:[A-Z0-9][A-Z0-9.-]* )*?(?:MODELS|ARGON))\b/g)]
-  const groups = heads.flatMap((h, i) => {
-    const seg = body.slice((h.index ?? 0) + (h[0] ?? '').length, heads[i + 1]?.index ?? body.length)
-    const name = titleCase(h[1] ?? '')
-    const listed = /Models within this group:\s*(.+?)\s*(?=Weekly|Five Hour)/.exec(seg)?.[1]
-    const windows = [...seg.matchAll(/(Weekly|Five Hour) Limit(?: Remaining)?\s*\[[^\]]*\]\s*([\d.]+)%\s*(?:Refreshes in ((?:\d+\s*[dhms]\s*)+))?/gi)].map(m => ({
-      kind: /^five/i.test(m[1] ?? '') ? 'five_hour' : 'seven_day',
-      // agy shows what is left; the pane and routing speak in used.
-      percentUsed: Math.round((100 - Number(m[2])) * 100) / 100,
-      ...iso(m[3] ? refreshesIn(m[3], now) : undefined),
-    }))
-    return windows.length > 0 ? [{ name, models: listed ? listed.split(/,\s*/) : [name], windows }] : []
-  })
-  if (groups.length === 0) return undefined
-  const credits = [...text.matchAll(/AI:\s*([A-Za-z][A-Za-z ]{0,30}?)(?=\s*(?:·|│|\d|$))/g)].at(-1)?.[1]
-  return { windows: [], groups, ...(credits ? { credits: `AI credits: ${credits.toLowerCase()}` } : {}), source: 'agy /usage', at: now }
-}
-
-/** Kimi /usage: only its "Plan usage" box is about the account. */
-const parseKimiUsage = (text: string, now: number): OrchestraQuota | undefined => {
-  const i = text.lastIndexOf('Plan usage')
-  if (i < 0) return undefined
-  const note = oneLine(text.slice(i + 'Plan usage'.length).split(/╰/)[0]?.replace(/[│╭╮╯─]/g, ' ') ?? '', 120)
-  return { windows: [], ...(note ? { note } : {}), source: 'kimi /usage', at: now }
-}
-
-/** "Gemini 3.8 Flash" names the ids gemini-3.8-flash-*. */
 const slug = (s: string) => s.toLowerCase().replace(/[\s.]+/g, '-')
 
 let quotaRun: Promise<void> | undefined
@@ -907,7 +639,7 @@ const readQuotas = async ($: EngineInterface) => {
           if (last !== undefined) {
             const w = full.find(x => Date.parse(x.resetsAt!) === last)!
             next[key] = { reason: `${g.name}: ${LIMIT_NAMES[w.kind] ?? w.kind} limit used up`, until: last, kind: 'limit', at: now }
-          } else if (next[key] && (next[key]!.kind ?? kindOf(next[key]!.reason)) !== 'refused') {
+          } else if (next[key] && (next[key]!.kind ?? kindOfRefusal(next[key]!.reason)) !== 'refused') {
             // The group has room again: a past limit or credits refusal no longer holds.
             delete next[key]
           }
@@ -960,8 +692,19 @@ const fallbackFor = (all: OrchestraModel[], provider: OrchestraExternal, refused
   return tiers.length > 0 ? open.find(m => tiers.some(t => TIER_MATCH[t].test(m.id))) : open[0]
 }
 
+const loadJunieModels = async ($: EngineInterface) => {
+  const result = await $.process.run(viaShell(['junie', 'list-models']), { timeoutMs: 10_000 })
+  return result.exitCode === 0 ? parseJunieModels(result.stdout) : []
+}
+
+const loadAutoModel = async ($: EngineInterface, provider: 'gemini' | 'qwen') => {
+  const result = await $.process.run(viaShell([provider, '--help']), { timeoutMs: 5_000 })
+  return result.exitCode === 0 && ['--prompt', '--approval-mode', 'stream-json'].every(flag => result.stdout.includes(flag)) ? [autoModel(provider)] : []
+}
+
 const loadCatalog = async ($: EngineInterface) => {
   const none = (): OrchestraModel[] => []
+  const now = await $.clock.now()
   const fresh = (
     await Promise.all([
       loadCodexModels($).catch(none),
@@ -969,18 +712,29 @@ const loadCatalog = async ($: EngineInterface) => {
       loadOpencodeModels($).catch(none),
       loadCopilotModels($).catch(none),
       loadKimiModels($).catch(none),
+      loadJunieModels($).catch(none),
+      loadAutoModel($, 'gemini').catch(none),
+      loadAutoModel($, 'qwen').catch(none),
     ])
-  ).flat()
+  ).flat().map(m => ({ ...m, verifiedAt: now }))
   // A CLI that answered nothing (offline, slow sign-in) keeps the models it listed last time.
   const previous = await read($, catalog)
-  const kept = previous.filter(m => !fresh.some(f => f.provider === m.provider))
+  const kept = previous.filter(m => !fresh.some(f => f.provider === m.provider)).map(m => m.verifiedAt === undefined ? m : { ...m, stale: true })
   const all = applyBlocks([...fresh, ...kept], await readBlocks($), await $.clock.now())
   await update($, catalog, () => all)
   await $.store.set('catalog', all)
 }
 
 type DelegateInput = {
-  action?: 'start' | 'stop' | 'list' | 'probe'
+  action?: 'start' | 'stop' | 'list' | 'probe' | 'route'
+  tier?: RouteRequest['tier']
+  kind?: RouteRequest['kind']
+  contextTokens?: number
+  maxOutputTokens?: number
+  allowFallback?: boolean
+  autoSelected?: boolean
+  /** The effort came with the auto-selected model, not from the caller: a retry may pick another. */
+  autoEffort?: boolean
   provider?: OrchestraExternal
   task?: string
   label?: string
@@ -1039,138 +793,7 @@ ${(await read($, notes)).slice(-30).map(line).join('\n') || '- none'}
 
 // shortcut: a stop is noticed on the child's next output; a silent child runs until it writes or exits.
 const stopRequested = new Set<string>()
-
-const effortInName = (model: string) => /-(low|medium|high)$/.exec(model)?.[1]
-
-const argvFor = (input: DelegateInput, prompt: string, reportPath: string) => {
-  const write = input.write !== false
-  if (input.provider === 'codex') {
-    return [
-      'codex', 'exec', '--json', '--skip-git-repo-check',
-      '-s', write ? 'workspace-write' : 'read-only',
-      // The CLI itself saves the final message, so a report survives a read-only sandbox.
-      '-o', reportPath,
-      ...(input.model ? ['-m', input.model] : []),
-      ...(input.effort ? ['-c', `model_reasoning_effort="${input.effort}"`] : []),
-      ...(input.fast ? ['-c', 'service_tier="priority"'] : []),
-      prompt,
-    ]
-  }
-  if (input.provider === 'opencode') {
-    // --auto approves what the agent allows; the plan agent denies edits, so read-only holds without a prompt.
-    return [
-      'opencode', 'run', '--format', 'json', '--auto',
-      ...(write ? [] : ['--agent', 'plan']),
-      ...(input.model ? ['-m', input.model] : []),
-      prompt,
-    ]
-  }
-  if (input.provider === 'copilot') {
-    // Print mode needs every tool pre-approved; "write" denied keeps a read-only task from editing.
-    // No --model and no effort: auto picks both, and refuses an effort.
-    return ['copilot', '-p', prompt, '--output-format', 'json', '--allow-all-tools', '--disable-client-telemetry', ...(write ? [] : ['--deny-tool=write'])]
-  }
-  if (input.provider === 'kimi') {
-    // shortcut: kimi -p refuses --auto, --yolo and --plan, so read-only rests on the prompt.
-    return ['kimi', '-p', prompt, '--output-format', 'stream-json', ...(input.model ? ['-m', input.model] : [])]
-  }
-  // Print mode silently refuses any tool that asks for confirmation and ends the turn with no answer;
-  // the sandbox keeps commands to the project (and temp), so approving them is bounded.
-  // shortcut: agy read-only rests on the prompt (plan mode only drafts a plan), until agy has a read-only sandbox.
-  return [
-    'agy', '-p', prompt, '--output-format', 'stream-json',
-    '--mode', 'accept-edits', '--sandbox', '--dangerously-skip-permissions',
-    ...(input.model ? ['--model', input.model] : []),
-    ...(input.effort && !effortInName(input.model ?? '') ? ['--effort', input.effort] : []),
-  ]
-}
-
-/** What one line of a CLI's JSON stream tells the pane. */
-type StreamFact = { doing?: string; edited?: string[]; read?: string[]; text?: string; finalText?: string; tokens?: number; model?: string; error?: string; premium?: number }
-
-const WRITE_TOOL = /write|replace|edit|create|delete|move|rename|patch/i
-
-// The file paths among a tool call's arguments.
-const pathsIn = (params: Record<string, unknown>) =>
-  Object.entries(params)
-    .filter(([key, value]) => /file|path/i.test(key) && typeof value === 'string')
-    .map(([, value]) => value as string)
-
-const toolFact = (tool: string, params: Record<string, unknown>): StreamFact => {
-  const paths = pathsIn(params)
-  const kind = WRITE_TOOL.test(tool) ? 'edited' : 'read'
-  return { doing: `${tool} ${paths.map(fileName).join(', ')}`.trim(), ...(paths.length > 0 ? { [kind]: paths } : {}) }
-}
-
-const readStreamLine = (provider: OrchestraExternal, line: string): StreamFact => {
-  let ev: Record<string, any>
-  try {
-    ev = JSON.parse(line)
-  } catch {
-    return {}
-  }
-  if (provider === 'codex') {
-    const item = ev.item ?? {}
-    if (ev.type === 'turn.completed' && ev.usage) return { tokens: Number(ev.usage.input_tokens ?? 0) }
-    if (ev.type === 'turn.failed' || ev.type === 'error') return { error: String(ev.error?.message ?? ev.message ?? 'failed') }
-    if (item.type === 'command_execution') return { doing: `$ ${String(item.command ?? '').replace(/^\/bin\/\w+ -lc /, '')}` }
-    if (item.type === 'file_change') {
-      const paths = (item.changes ?? []).map((c: { path?: string }) => c.path).filter((p: unknown): p is string => typeof p === 'string')
-      return { doing: `editing ${paths.map(fileName).join(', ')}`, edited: paths }
-    }
-    if (item.type === 'agent_message' && ev.type === 'item.completed') return { doing: `says: ${String(item.text ?? '')}`, finalText: String(item.text ?? '') }
-    if (item.type && ev.type === 'item.started') return { doing: String(item.type).replace(/_/g, ' ') }
-    return {}
-  }
-  if (provider === 'opencode') {
-    const part = ev.part ?? {}
-    if (ev.type === 'text' && typeof part.text === 'string') return { doing: `says: ${part.text}`, finalText: part.text }
-    if (ev.type === 'tool_use') return toolFact(String(part.tool ?? 'tool'), part.state?.input ?? {})
-    if (ev.type === 'step_finish' && part.tokens) return { tokens: Number(part.tokens.input ?? 0) + Number(part.tokens.cache?.read ?? 0) }
-    if (ev.type === 'error') return { error: String(ev.error?.data?.message ?? ev.error?.message ?? ev.error?.name ?? 'failed') }
-    return {}
-  }
-  if (provider === 'copilot') {
-    const d = ev.data ?? {}
-    if (ev.type === 'session.auto_mode_resolved') return { model: d.chosenModel }
-    if (ev.type === 'assistant.message') return { model: d.model, ...(d.content ? { doing: `says: ${d.content}`, finalText: String(d.content) } : {}) }
-    if (ev.type === 'tool.execution_start') return { doing: String(d.toolTitle ?? d.toolName ?? 'tool') }
-    if (ev.type === 'tool.execution_complete') {
-      const paths = (d.fileEdits ?? []).map((f: { path?: string }) => f.path).filter((p: unknown): p is string => typeof p === 'string')
-      return paths.length > 0 ? { doing: `edited ${paths.map(fileName).join(', ')}`, edited: paths } : {}
-    }
-    if (ev.type === 'session.error' || ev.type === 'error') return { error: String(d.message ?? ev.message ?? 'failed') }
-    if (ev.type === 'result') return { premium: Number(ev.usage?.premiumRequests ?? 0) }
-    return {}
-  }
-  if (provider === 'kimi') {
-    // shortcut: seen so far are {role, content} lines; tool calls are read as OpenAI-style tool_calls.
-    if (ev.role !== 'assistant') return ev.type === 'error' ? { error: String(ev.message ?? 'failed') } : {}
-    const call = ev.tool_calls?.[0]?.function
-    if (call) {
-      let args: Record<string, unknown> = {}
-      try {
-        args = JSON.parse(call.arguments ?? '{}')
-      } catch {}
-      return toolFact(String(call.name ?? 'tool'), args)
-    }
-    const text = typeof ev.content === 'string' ? ev.content : Array.isArray(ev.content) ? ev.content.map((c: { text?: string }) => c?.text ?? '').join('') : ''
-    return text ? { doing: `says: ${text}`, finalText: text } : {}
-  }
-  if (ev.event === 'init') return { model: ev.init?.model }
-  if (ev.event === 'result') {
-    const r = ev.result ?? {}
-    return { finalText: String(r.response ?? ''), ...(r.status && r.status !== 'SUCCESS' ? { error: String(r.error || r.status) } : {}) }
-  }
-  if (ev.event === 'error') return { error: String(ev.error?.message ?? ev.message ?? 'failed') }
-  const step = ev.step_update
-  if (step === undefined) return {}
-  const fact: StreamFact = {}
-  if (step.usage) fact.tokens = Number(step.usage.input_tokens ?? 0) + Number(step.usage.cache_read_tokens ?? 0)
-  if (typeof step.text_delta === 'string') fact.text = step.text_delta
-  if (step.tool_name && step.state === 'ACTIVE') Object.assign(fact, toolFact(step.tool_name, step.tool_info?.parameters ?? {}))
-  return fact
-}
+const externalSequence: Partial<Record<OrchestraExternal, number>> = {}
 
 /** Lines "TO <name>: <message>" in a report become board notes. */
 const messagesIn = (report: string) =>
@@ -1196,10 +819,10 @@ Recent board: ${allNotes.slice(-8).map(n => oneLine(line(n), 200)).join(' | ') |
 Shared board file: ${BOARD_FILE} (who holds which file, notes, other agents' reports in ${DIR}/reports/). It is rewritten as the team works: read it before you start, before you edit a file another agent may touch, and again before you finish.
 
 Your report is read by ${input.reportTo ?? from}${input.review ? ` and checked by a ${PROVIDER_NAMES[input.review]} reviewer` : ''}. ${
-    // Only agy writes its own report; the others' final message is saved for them (read-only ones cannot write it).
-    input.provider !== 'agy'
+    // AGY and Junie can write a report for write tasks. Read-only runs depend on the final response.
+    input.write === false || (input.provider !== 'agy' && input.provider !== 'junie')
       ? `Your final message is saved as your report in ${reportPath}, so make that final message the complete report; do not write that file yourself.`
-      : `Write your complete report to ${reportPath} before you finish (that file is yours to write${input.write === false ? ', the only one' : ''}), and end your reply with the same report.`
+      : `Write your complete report to ${reportPath} before you finish (that file is yours to write), and end your reply with the same report.`
   }
 Report format (Markdown):
 ## Summary
@@ -1251,7 +874,7 @@ const runExternal = async ($: EngineInterface, id: string, input: DelegateInput,
   }
 
   try {
-    const child = $.process.spawn({ argv: viaShell(argvFor(input, prompt, reportPath)) })
+    const child = $.process.spawn({ argv: viaShell(argvFor(effortInName(input.model ?? '') ? { ...input, effort: undefined } : input, prompt, reportPath)) })
     const it = child[Symbol.asyncIterator]()
     for (;;) {
       const step = await it.next()
@@ -1294,8 +917,14 @@ const runExternal = async ($: EngineInterface, id: string, input: DelegateInput,
   const refused =
     exitFailed && error !== 'stopped' ? await blockRefused($, provider, input.model ?? 'default', `${error}\n${stderr}`).catch(() => undefined) : undefined
   // A refused model gets one retry on another model of the same CLI and tier before anyone hears of it.
-  const next = refused === 'model' && !input.retried ? fallbackFor(await liveCatalog($), provider, input.model ?? '') : undefined
-  if (next !== undefined) {
+  const mayRetry = refused === 'model' && !input.retried && (input.allowFallback || input.autoSelected)
+    && known.size === (input.files?.length ?? 0) && (input.write === false || trail.length === 0)
+  const again = { ...input, model: undefined, ...(input.autoEffort ? { effort: undefined } : {}) }
+  const next = mayRetry ? input.autoSelected
+    ? ((await recommend($, again)).selected ?? (input.tier ? undefined : (await recommend($, { ...again, tier: 'small' })).selected))?.model
+    : fallbackFor(await liveCatalog($), provider, input.model ?? '')
+    : undefined
+  if (next !== undefined && next.id !== input.model) {
     const { effort: _, ...rest } = input
     const keepEffort = input.effort !== undefined && next.efforts.includes(input.effort)
     const retry: DelegateInput = { ...rest, ...(keepEffort ? { effort: input.effort } : {}), model: next.id, retried: true, retriedFrom: input.model ?? 'default' }
@@ -1305,6 +934,7 @@ const runExternal = async ($: EngineInterface, id: string, input: DelegateInput,
     await writeShared($, reportPath, '').catch(() => {})
     return runExternal($, id, retry, label, from, prompt, reportPath)
   }
+  await recordOutcome($, provider, input.model ?? 'default', input.tier ?? 'medium', failed, error === 'stopped').catch(() => {})
   const reader = input.reportTo?.trim() || from
   await writeShared(
     $,
@@ -1365,36 +995,25 @@ ${exitFailed && stderr.trim() ? `\n## stderr (tail)\n\`\`\`\n${stderr.trim().sli
   }
 }
 
-/** Sends each model one tiny prompt and records which ones the account accepts. */
-const probeModels = async ($: EngineInterface, only?: OrchestraExternal) => {
+/** Sends one prompt to a model the coordinator explicitly selected. */
+const probeModels = async ($: EngineInterface, provider?: OrchestraExternal, model?: string) => {
+  if (!provider || !model) return 'Select one provider and one model to probe. The probe uses that account.'
+  if (provider === 'junie') return 'Junie print mode has no read-only probe. Use doctor for its published catalog.'
   await loadCatalog($)
-  // Copilot's auto always answers; probing it would only spend a premium request.
-  const targets = (await read($, catalog)).filter(m => (only === undefined || m.provider === only) && !(m.provider === 'copilot' && m.id === 'auto'))
-  await writeShared($, `${DIR}/probe.txt`, '')
-  const lines: string[] = []
-  // ponytail: 4 at a time keeps CLIs that share one background service from starving; a full sweep takes a few minutes.
-  for (let i = 0; i < targets.length; i += 4) {
-    await Promise.all(
-      targets.slice(i, i + 4).map(async m => {
-        const ask: DelegateInput = { provider: m.provider, model: m.id, write: false, ...(m.efforts.includes('low') ? { effort: 'low' } : {}) }
-        const run = await $.process
-          .run(viaShell(argvFor(ask, 'Reply with exactly: OK', `${DIR}/probe.txt`)), { timeoutMs: 120_000 })
-          .catch(err => ({ exitCode: 1, stdout: '', stderr: String(err) }))
-        const error = run.stdout.split('\n').map(l => readStreamLine(m.provider, l).error).find(e => e !== undefined) ?? ''
-        const name = `${m.provider}:${m.id}`
-        if (run.exitCode === 0 && error === '') {
-          await changeBlocks($, ({ [name]: _a, [m.provider]: _b, ...rest }) => rest)
-          lines.push(`ok      ${name}`)
-          return
-        }
-        const said = `${error}\n${run.stderr}`.split('\n').filter(l => l.trim())
-        const refused = await blockRefused($, m.provider, m.id, said.join('\n'))
-        lines.push(`${refused ? 'refused' : 'failed '} ${name}: ${oneLine(said.find(l => REFUSAL.test(l)) ?? said.at(-1) ?? `exit ${run.exitCode}`, 110)}`)
-      }),
-    )
+  const selected = (await read($, catalog)).find(m => !m.stale && m.provider === provider && m.id === model)
+  if (!selected) return 'The selected CLI did not advertise that model.'
+  const ask: DelegateInput = { provider, model, write: false, ...(selected.efforts.includes('low') ? { effort: 'low' } : {}) }
+  const run = await $.process.run(viaShell(argvFor(ask, 'Reply with exactly: OK')), { timeoutMs: 120_000 })
+    .catch(err => ({ exitCode: 1, stdout: '', stderr: String(err) }))
+  const error = run.stdout.split('\n').map(line => readStreamLine(provider, line).error).find(Boolean) ?? ''
+  const name = `${provider}:${model}`
+  if (run.exitCode === 0 && !error) {
+    await changeBlocks($, ({ [name]: _a, [provider]: _b, ...rest }) => rest)
+    return `ok ${name}`
   }
-  await loadQuotas($).catch(() => {})
-  return lines.sort().join('\n') || '(no models to probe)'
+  const said = `${error}\n${run.stderr}`.split('\n').filter(line => line.trim())
+  const refused = await blockRefused($, provider, model, said.join('\n'))
+  return `${refused ? 'refused' : 'failed'} ${name}: ${oneLine(said.find(line => REFUSAL_RE.test(line)) ?? said.at(-1) ?? `exit ${run.exitCode}`, 110)}`
 }
 
 const startExternal = async ($: EngineInterface, input: DelegateInput) => {
@@ -1402,20 +1021,35 @@ const startExternal = async ($: EngineInterface, input: DelegateInput) => {
   if (provider === undefined || !EXTERNAL.includes(provider)) return { result: `Error: provider must be one of ${EXTERNAL.map(p => `"${p}"`).join(', ')}.` }
   if (!input.task?.trim()) return { result: 'Error: task is required.' }
   const known = (await liveCatalog($)).filter(m => m.provider === provider)
-  // Copilot is always auto; an OpenCode task with no model goes to the free DeepSeek one.
+  if (provider === 'junie' && input.write === false) return { result: 'Error: Junie CLI cannot enforce a read-only task in print mode.' }
+  if (input.fast && provider !== 'codex') return { result: 'Error: fast is only supported by Codex.' }
+  // A reviewer runs read-only after the task: one that cannot must be refused before the task spends anything.
+  if (input.review === 'junie') return { result: 'Error: Junie cannot review: it has no read-only mode. Pick another reviewer.' }
+  if (input.review && input.review !== 'claude' && !(await liveCatalog($)).some(m => m.provider === input.review && m.blocked === undefined)) {
+    return { result: `Error: reviewer ${input.review} is not available on this machine right now. Pick another reviewer.` }
+  }
+  // Copilot's adapter keeps the CLI in auto mode.
   if (provider === 'copilot') {
-    const { effort: _, ...rest } = input
-    input = { ...rest, model: 'auto' }
-  } else if (provider === 'opencode' && !input.model) {
-    const deepseek = known.find(m => m.blocked === undefined && /deepseek.*free/.test(m.id))
-    if (deepseek) input = { ...input, model: deepseek.id }
+    if ((input.model && input.model !== 'auto') || input.effort) return { result: 'Error: this Copilot adapter only supports model auto, with no effort override.' }
+    input = { ...input, model: 'auto' }
   }
   if (known.length === 0) return { result: `Error: ${provider} is not installed or reported no models on this machine.` }
   const open = known.filter(m => m.blocked === undefined)
   if (open.length === 0) return { result: `Error: ${provider} is refusing this account right now (${known[0]?.blocked}). Use another provider.` }
+  if (!input.model) {
+    const ranked = await recommend($, input)
+    const route = !ranked.selected && !input.tier ? await recommend($, { ...input, tier: 'small' }) : ranked
+    if (!route.selected) return { result: `Error: no eligible model for ${provider}. ${route.excluded.slice(0, 4).join('; ')}` }
+    input = { ...input, model: route.selected.model.id, effort: input.effort ?? route.selected.effort, autoSelected: true, autoEffort: input.effort === undefined }
+  }
   const picked = known.find(m => m.id === input.model)
+  if (picked?.stale && !picked.blocked) return { result: `Error: ${provider}'s model catalog could not be refreshed. Try again when the CLI responds.` }
+  const embedded = effortInName(input.model ?? '')
   if (input.model && picked === undefined) {
     return { result: `Error: ${provider} has no model "${input.model}". Available: ${open.map(m => m.id).join(', ')}.` }
+  }
+  if (input.effort && !(embedded ? input.effort === embedded : picked?.efforts.includes(input.effort))) {
+    return { result: `Error: effort "${input.effort}" is unavailable for "${input.model}". Supported: ${embedded ?? (picked?.efforts.join(', ') || 'none')}.` }
   }
   if (picked?.blocked !== undefined) {
     return { result: `Error: ${provider} model "${input.model}" was refused by this account (${picked.blocked}). Available: ${open.map(m => m.id).join(', ')}.` }
@@ -1430,14 +1064,15 @@ const startExternal = async ($: EngineInterface, input: DelegateInput) => {
     return { result: `Not started: ${busy.map(p => `${p} is held by "${held[p]?.label}"`).join('; ')}. Pick other files or wait for that agent.` }
   }
 
-  const n = Object.values(live).filter(a => a.provider === provider).length + 1
+  const n = (externalSequence[provider] ?? 0) + 1
+  externalSequence[provider] = n
   const id = `${provider}-${n}`
   const label = input.label?.trim() || `${provider}-${n}`
   const group = input.group?.trim() || (input.agentId === undefined ? undefined : live[input.agentId]?.group) || autoGroup(provider, input.write !== false)
   const model = input.model ?? 'default'
-  const takesEffort = TAKES_EFFORT.includes(provider) && !(provider === 'copilot' && (model === 'auto' || model === 'default'))
+  const takesEffort = TAKES_EFFORT.includes(provider)
   const effort = effortInName(model) ?? (takesEffort ? (input.effort ?? 'default') : '-')
-  const window = picked?.window ?? (provider === 'agy' ? 1_000_000 : provider === 'codex' ? 272_000 : 200_000)
+  const window = picked?.window ?? 0
 
   await update($, agents, all => ({
     ...all,
@@ -1448,9 +1083,6 @@ const startExternal = async ($: EngineInterface, input: DelegateInput) => {
   await showStatus($)
 
   const reportPath = `${DIR}/reports/${stamp(await $.clock.now())}-${id}.md`
-  if (input.review && input.review !== 'claude' && !(await liveCatalog($)).some(m => m.provider === input.review && m.blocked === undefined)) {
-    input = { ...input, review: 'claude' }
-  }
   await writeBoardFile($).catch(() => {})
   const prompt = await externalPrompt($, input, label, from, group, reportPath)
   // Runs on after the tool answers; the module unloading kills the child.
@@ -1466,6 +1098,38 @@ const startExternal = async ($: EngineInterface, input: DelegateInput) => {
 }
 
 // --- Hooks -----------------------------------------------------------------
+
+type RoutingHistory = NonNullable<NonNullable<Parameters<typeof chooseRoute>[2]>['history']>
+let routingHistoryQueue: Promise<unknown> = Promise.resolve()
+const recordOutcome = ($: EngineInterface, provider: OrchestraExternal, model: string, tier: string, failed: boolean, stopped: boolean) => {
+  if (stopped) return Promise.resolve()
+  const key = `${provider}:${model}:${tier}`
+  const saved = routingHistoryQueue.catch(() => {}).then(async () => {
+    const history = ((await $.store.get('routingHistory').catch(() => undefined)) ?? {}) as RoutingHistory
+    const prior = history[key] ?? {}
+    delete history[key]
+    await $.store.set('routingHistory', Object.fromEntries([
+      ...Object.entries(history).slice(-199),
+      [key, { runs: (prior.runs ?? 0) + 1, failures: (prior.failures ?? 0) + Number(failed) }],
+    ]))
+  })
+  routingHistoryQueue = saved
+  return saved
+}
+
+const recommend = async ($: EngineInterface, input: DelegateInput) => {
+  const now = await $.clock.now()
+  const profile = await $.store.get('routingProfile').catch(() => undefined)
+  const history = await $.store.get('routingHistory').catch(() => undefined)
+  const currentModels = await liveCatalog($)
+  const allowHost = input.provider === undefined && input.tier === 'small'
+  const native = allowHost ? ['haiku', 'sonnet', 'opus'].map(id => ({ ...autoModel('claude'), id, efforts: ['low', 'medium', 'high'] })) : []
+  return chooseRoute([...native, ...currentModels], {
+    host: 'claude', provider: input.provider, model: input.model, effort: input.effort,
+    tier: input.tier, kind: input.kind, contextTokens: input.contextTokens, maxOutputTokens: input.maxOutputTokens,
+    eligibleProviders: (allowHost ? PROVIDER_ORDER : EXTERNAL).filter(p => input.write !== false || p !== 'junie'),
+  }, { profile: profile as NonNullable<Parameters<typeof chooseRoute>[2]>['profile'], history: history as NonNullable<Parameters<typeof chooseRoute>[2]>['history'], usage: await read($, quotas), now })
+}
 
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
@@ -1495,12 +1159,17 @@ export const register: Register = on => {
       inputSchema: {
         type: 'object',
         properties: {
-          action: { type: 'string', enum: ['start', 'stop', 'list', 'probe'] },
+          action: { type: 'string', enum: ['start', 'stop', 'list', 'probe', 'route'] },
           provider: { type: 'string', enum: EXTERNAL },
           task: { type: 'string', description: 'Full, self-contained instructions: the agent sees nothing of this conversation.' },
           label: { type: 'string', description: 'Short name for the pane and the board, e.g. "codex-review".' },
           model: { type: 'string', description: 'A model id from the orchestra routing list; omit for the CLI default.' },
-          effort: { type: 'string', enum: ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'] },
+          effort: { type: 'string', enum: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'] },
+          tier: { type: 'string', enum: TIERS },
+          kind: { type: 'string', enum: KINDS },
+          contextTokens: { type: 'integer', minimum: 0 },
+          maxOutputTokens: { type: 'integer', minimum: 0 },
+          allowFallback: { type: 'boolean', description: 'Allow a retry with another model after a refusal.' },
           fast: { type: 'boolean', description: 'Codex only: priority tier, about 2x speed at higher usage.' },
           write: { type: 'boolean', description: 'false runs it read-only (review, survey, plan). Default true.' },
           files: { type: 'array', items: { type: 'string' }, description: 'Absolute paths it owns; claimed for it until it finishes.' },
@@ -1554,6 +1223,12 @@ export const register: Register = on => {
 
   on('command.run', { command: 'orchestra' }, async ($, e) => {
     const [word, value] = e.args.trim().toLowerCase().split(/\s+/)
+    if (word === 'profile') {
+      if (value !== 'personal' && value !== 'balanced') return { text: 'Use /orchestra profile personal or /orchestra profile balanced.' }
+      await $.store.set('routingProfile', { name: value })
+      $.ui.invalidate('ui.render')
+      return { text: `Orchestra routing profile: ${value}.` }
+    }
     if (word === 'lean') {
       const isOn = value === 'on' ? true : value === 'off' ? false : !(await isLean($))
       await $.store.set('lean', isOn)
@@ -1692,7 +1367,8 @@ export const register: Register = on => {
       await patchAgent($, agent.id, { doing: 'stopping' })
       return { result: `Stopping "${agent.label}"; it ends on its next output.` }
     }
-    if (action === 'probe') return { result: await probeModels($, input.provider) }
+    if (action === 'route') return { result: JSON.stringify(await recommend($, input)) }
+    if (action === 'probe') return { result: await probeModels($, input.provider, input.model) }
     if (action === 'list') {
       const ext = Object.values(await read($, agents)).filter(a => a.provider !== 'claude')
       return {
@@ -1769,6 +1445,7 @@ export const register: Register = on => {
     const view = await read($, team)
     const relayNow = await read($, relayState)
     const lean = await isLean($)
+    const profile = (await $.store.get('routingProfile').catch(() => undefined)) as { name?: string } | undefined
     const now = await $.clock.now()
     const isOpen = (section: string) => (view.open ?? []).includes(section)
     const toggle = (section: string) =>
@@ -1780,7 +1457,7 @@ export const register: Register = on => {
       return a ? `${label} (${PROVIDER_NAMES[a.provider]})` : label
     }
     const pct = (used: number, total: number) => `${Math.round((used / Math.max(1, total)) * 100)}%`
-    const PROVIDER_COLOR: Record<OrchestraProvider, string> = { claude: 'magenta', codex: 'blue', agy: 'yellow', opencode: 'green', copilot: 'white', kimi: 'red' }
+    const PROVIDER_COLOR: Record<OrchestraProvider, string> = { claude: 'magenta', codex: 'blue', agy: 'yellow', opencode: 'green', copilot: 'white', kimi: 'red', junie: 'cyan', gemini: 'yellow', qwen: 'magenta' }
     const ROLE_ICON: Record<OrchestraTouch['role'], string> = { edits: '✎', audits: '◉', reads: '◎', plans: '◇' }
 
     const card = (title: string, hint: string | undefined, ...body: RenderChildren[]) => (
@@ -1827,16 +1504,19 @@ export const register: Register = on => {
     const NO_USAGE: Record<OrchestraExternal, string> = {
       codex: 'no reading yet: codex /status runs in a hidden terminal',
       agy: 'no reading yet: agy /usage runs in a hidden terminal',
-      opencode: 'free models: no quota, shows its last refusal',
+      opencode: 'quota unknown; billing depends on the model',
       copilot: `${premium} premium request${premium === 1 ? '' : 's'} this month · counted by the mod (gh api gave no reading)`,
       kimi: 'no reading yet: kimi /usage runs in a hidden terminal',
+      junie: 'quota unknown; check your JetBrains account',
+      gemini: 'quota unknown; check Gemini CLI',
+      qwen: 'quota unknown; check Qwen Code',
     }
     const liveBlock = (key: string) => {
       const b = blocks[key]
       return b !== undefined && now < b.until ? b : undefined
     }
     const blockLine = (name: string, b: Block) => {
-      const kind = b.kind ?? kindOf(b.reason)
+      const kind = b.kind ?? kindOfRefusal(b.reason)
       // A limit lifts at its reset; a plan or credits block lifts when a probe sees the model answer, or at its default end.
       const lifts = kind === 'limit' || b.until - now < 86_400_000 ? `until ${clockAt(b.until, now)} (in ${until(b.until - now)})` : `until a probe answers, or ${clockAt(b.until, now)}`
       return (
@@ -1863,7 +1543,7 @@ export const register: Register = on => {
       })
       if (models.length === 0 && q === undefined && wide === undefined) return null
       const open = models.filter(m => m.blocked === undefined).length
-      const wideKind = wide ? (wide.kind ?? kindOf(wide.reason)) : undefined
+      const wideKind = wide ? (wide.kind ?? kindOfRefusal(wide.reason)) : undefined
       const state = wideKind ? KIND_LABEL[wideKind] : models.length > 0 && open === 0 ? 'all models blocked' : modelBlocks.length > 0 ? `${open}/${models.length} models available` : 'available'
       const color = wideKind ? KIND_COLOR[wideKind] : models.length > 0 && open === 0 ? 'red' : modelBlocks.length > 0 ? 'yellow' : 'green'
       return (
@@ -1939,7 +1619,7 @@ export const register: Register = on => {
           </Text>
           <Text dimColor>
             {'  '}
-            {short(a.model)} · effort {a.effort} · ctx {bar(a.tokens, a.window)} {kTokens(a.tokens)}/{kTokens(a.window)} {pct(a.tokens, a.window)}
+            {short(a.model)} · effort {a.effort} · {a.window > 0 ? `ctx ${bar(a.tokens, a.window)} ${kTokens(a.tokens)}/${kTokens(a.window)} ${pct(a.tokens, a.window)}` : a.tokens > 0 ? `ctx ${kTokens(a.tokens)} used` : 'context unknown'}
           </Text>
           <Text dimColor>
             {'  '}task from {a.from}: {oneLine(a.task, 110)}
@@ -2059,6 +1739,7 @@ export const register: Register = on => {
               {kTokens(top.window)} ({pct(top.tokens, top.window)}){top.model !== '' && <Text dimColor> · {short(top.model)} · effort {top.effort}</Text>}
             </Text>
           ),
+          <Text dimColor>Routing profile · {profile?.name ?? 'balanced'}</Text>,
           EXTERNAL.map(quotaBlock),
         )}
         {card(
@@ -2221,7 +1902,7 @@ export const register: Register = on => {
               </Text>
               <Text dimColor>
                 {' '}
-                · {relayNow.count} condensed · ~{Math.round(relayNow.saved / 4)} tokens saved
+                · {relayNow.count} condensed · {relayNow.saved} fewer characters
               </Text>
             </Text>
             <Button key="team-relay" label={relayNow.isOn ? 'Turn off' : 'Turn on'} onPress={() => void update($, relayState, r => ({ ...r, isOn: !r.isOn }))} />

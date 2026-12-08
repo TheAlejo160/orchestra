@@ -6,7 +6,7 @@ export type OrchestraMain = {
 }
 
 /** Where an agent runs: a Claude subagent or one of the external CLIs (Codex, Antigravity, OpenCode, Copilot, Kimi). */
-export type OrchestraProvider = 'claude' | 'codex' | 'agy' | 'opencode' | 'copilot' | 'kimi'
+export type OrchestraProvider = 'claude' | 'codex' | 'agy' | 'opencode' | 'copilot' | 'kimi' | 'junie' | 'gemini' | 'qwen'
 
 export type OrchestraExternal = Exclude<OrchestraProvider, 'claude'>
 
@@ -61,11 +61,14 @@ export type OrchestraLimit = { kind: string; percentUsed: number; resetsAt?: str
 
 /** A model an external CLI offers on this machine, read when the session starts. */
 export type OrchestraModel = {
-  provider: OrchestraExternal
+  provider: OrchestraProvider
   id: string
   name: string
   window: number
   efforts: string[]
+  source?: string
+  verifiedAt?: number
+  stale?: boolean
   /** Why the account refused it on a recent run (plan, quota, sign-in); routing skips it until the block expires. */
   blocked?: string
   /** When that block lapses (ms): the reset time the refusal named, or a default. */
