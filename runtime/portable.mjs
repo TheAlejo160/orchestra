@@ -5,19 +5,18 @@ import { access, mkdir, readFile, unlink } from 'node:fs/promises'
 import { dirname, isAbsolute, join, relative } from 'node:path'
 import { argvFor, codexModelRefused, EXTERNAL, PROVIDER_NAMES, PROVIDER_ORDER, readStreamLine, SUPPORTS_RESUME } from './providers.ts'
 import { chooseRoute, effortInName, KINDS, TIERS } from './router.ts'
+import { DEFAULT_ACCOUNT, accountEnv, accountKey, accountOf, accountsOf, loginCommand, readAccounts } from './accounts.mjs'
 import { discover, quotaSnapshot } from './discovery.mjs'
 import {
   ACCOUNT_WIDE_RE, condenseText, fileName, kindOfRefusal, LEAN_AGENT, oneLine,
   REFUSAL_RE, refusalKeys, resetIn, slug, symbolOf,
 } from './text.ts'
-import { atomicWrite, canonicalPath, claimPaths, claimSingle, listClaims, runId, runStatus, workspace } from './workspace.mjs'
+import { alive, atomicWrite, canonicalPath, claimPaths, claimSingle, listClaims, releaseRun, runId, runStatus, updateJson, workspace, writeBoard } from './workspace.mjs'
+import { buildHandoff, continuation, redact, saveCheckpoint } from './handoff.mjs'
 
 const SUPPORTED_READ_MODES = ['claude', 'codex', 'agy', 'opencode', 'copilot', 'gemini', 'qwen']
 const EFFORTS = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra']
-const ROLE_GROUPS = {
-  'orchestra:architect': 'Design', 'orchestra:builder': 'Build', 'orchestra:reviewer': 'Review',
-  'orchestra:polisher': 'Polish', 'codex:codex-rescue': 'Build',
-}
+const DEFAULT_TIMEOUT_MINUTES = 30
 const DEFAULT_CONCURRENCY = { total: 4, perProvider: 2, agy: 2 }
 const FALLBACK_FIRST = {
   agy: ['gemini-4-hydrogen-high', 'gemini-4-hydrogen-xhigh', 'gemini-4-hydrogen-medium', 'gemini-4-hydrogen-low'],
@@ -67,7 +66,9 @@ export async function loadConfig(file = join(homedir(), '.config', 'orchestra', 
       if (total !== undefined && (!Number.isInteger(total) || total < 1)) throw new Error('Invalid total concurrency limit')
       if (perProvider !== undefined && (!Number.isInteger(perProvider) || perProvider < 1)) throw new Error('Invalid per-provider concurrency limit')
     }
-    return config
+    const timeoutMinutes = config.timeoutMinutes === undefined ? DEFAULT_TIMEOUT_MINUTES : config.timeoutMinutes
+    if (!Number.isInteger(timeoutMinutes) || timeoutMinutes < 1 || timeoutMinutes > 240) throw new Error('timeoutMinutes must be an integer from 1 to 240')
+    return { ...config, timeoutMinutes, ...(config.accounts ? { accounts: readAccounts(config.accounts) } : {}) }
   } catch (error) {
     if (error.code === 'ENOENT') return {}
     throw error
@@ -98,8 +99,21 @@ async function layaShadow(setting, summary, route) {
 
 const currentWindow = (w, now) => (w.resetsAt !== undefined && Date.parse(w.resetsAt) <= now ? { kind: w.kind, percentUsed: 0 } : w)
 
-const autoGroup = (provider, write = true) => ROLE_GROUPS[provider] ?? (write ? 'Build' : 'Research')
+const modelKey = run => `${run.provider}:${run.requestedModel ?? run.model}`
+const finished = run => ['done', 'failed'].includes(run.status)
+const runnable = row => row && !['metered', 'unknown'].includes(row.billing)
 
+function chatContext(messages) {
+  const lines = []
+  let budget = 4000
+  for (let i = messages.length - 1; i >= 0 && budget > 20; i--) {
+    const { role, text } = messages[i]
+    const line = oneLine(`${role}: ${redact(text)}`, budget - 1)
+    lines.push(line)
+    budget -= line.length + 1
+  }
+  return lines.length ? `Previous conversation summary:\n${lines.reverse().join('\n')}\n\nNew user message:\n` : ''
+}
 
 const messagesIn = report =>
   [...String(report ?? '').matchAll(/^\s*TO\s+([^:\n]{1,80}):\s*([^\n]{1,500})$/gim)]
@@ -123,14 +137,11 @@ export class OrchestraRuntime {
   #refreshed = 0
   #quotas
   #measured = 0
-  #blocksQueue = Promise.resolve()
-  #touchesQueue = Promise.resolve()
-  #eventsQueue = Promise.resolve()
 
   constructor({ root, host = 'terminal', config = {} }) {
     this.#root = root
     this.#host = host
-    this.#config = config
+    this.#config = { timeoutMinutes: DEFAULT_TIMEOUT_MINUTES, ...config }
     this.#stateDir = defaultStateDir()
   }
 
@@ -154,40 +165,41 @@ export class OrchestraRuntime {
     catch { return fallback }
   }
 
-  async #writeStateFile(name, data) {
+  async #updateStateFile(name, fallback, mutate) {
     await mkdir(this.#stateDir, { recursive: true, mode: 0o700 })
-    await atomicWrite(join(this.#stateDir, name), JSON.stringify(data))
+    return updateJson(join(this.#stateDir, name), fallback, mutate)
   }
 
-  async #readBlocks() {
+  #activeBlocks(raw) {
     const now = Date.now()
-    const raw = await this.#readStateFile('blocks.json', {})
     return Object.fromEntries(Object.entries(raw).filter(([, b]) => b && typeof b.until === 'number' && now < b.until))
   }
 
-  #changeBlocks(mutate) {
-    const done = this.#blocksQueue.catch(() => {}).then(async () => {
-      const next = mutate(await this.#readBlocks())
-      await this.#writeStateFile('blocks.json', next)
-      return next
-    })
-    this.#blocksQueue = done
-    return done
+  async #readBlocks() {
+    return this.#activeBlocks(await this.#readStateFile('blocks.json', {}))
   }
 
-  async #recordBlock(provider, model, errorText) {
-    const line = String(errorText ?? '').split(/\n|; /).find(l => REFUSAL_RE.test(l) || (provider === 'codex' && codexModelRefused(l)))
+  #changeBlocks(mutate) {
+    return this.#updateStateFile('blocks.json', {}, blocks => mutate(this.#activeBlocks(blocks)))
+  }
+
+  async #recordBlock(provider, model, errorText, account) {
+    const codexRefused = line => provider === 'codex' && codexModelRefused(line)
+    const accountWide = line => ACCOUNT_WIDE_RE.test(line) && !codexRefused(line) && !(provider === 'junie' && /lite-only/i.test(line))
+    const lines = String(errorText ?? '').split(/\n|; /).filter(line => REFUSAL_RE.test(line) || codexRefused(line))
+    const line = lines.find(line => accountWide(line) || kindOfRefusal(line) === 'limit') ?? lines[0]
     if (!line) return undefined
-    const wide = ACCOUNT_WIDE_RE.test(line) && !(provider === 'codex' && codexModelRefused(line)) && !(provider === 'junie' && /lite-only/i.test(line))
-    if (!wide && (!model || model === 'default')) return undefined
+    const wide = accountWide(line)
     const now = Date.now()
     const kind = kindOfRefusal(line)
     const until = resetIn(line, now) ?? now + (kind === 'limit' ? 2 : 72) * 3_600_000
     const reason = oneLine(line.replace(/^(error:\s*)+/i, ''), 90)
     const ids = provider === 'junie' ? ((await this.#inventory)?.find(p => p.id === provider)?.models ?? []).map(m => m.id) : []
-    const keys = refusalKeys(provider, model, line, wide, ids)
-    await this.#changeBlocks(blocks => ({ ...blocks, ...Object.fromEntries(keys.map(key => [key, { reason, until, kind, at: now }])) }))
-    return wide ? 'provider' : 'model'
+    if (wide || (model && model !== 'default')) {
+      const keys = refusalKeys(provider, model, line, wide, ids).map(key => accountKey(provider, account) + key.slice(provider.length))
+      await this.#changeBlocks(blocks => ({ ...blocks, ...Object.fromEntries(keys.map(key => [key, { reason, until, kind, at: now }])) }))
+    }
+    return { scope: wide ? 'provider' : 'model', kind, reason }
   }
 
   async #applyBlocksToProviders(providers) {
@@ -195,7 +207,7 @@ export class OrchestraRuntime {
     return providers.map(p => ({
       ...p,
       models: p.models.map(m => {
-        const b = [blocks[`${p.id}:${m.id}`], blocks[p.id]].find(x => x && now < x.until)
+        const b = [blocks[`${p.key}:${m.id}`], blocks[p.key]].find(x => x && now < x.until)
         return b ? { ...m, blocked: b.reason, blockedUntil: b.until } : m
       }),
     }))
@@ -204,9 +216,9 @@ export class OrchestraRuntime {
   async #countPremium(n) {
     if (!Number.isFinite(n) || n <= 0) return
     const month = new Date().toISOString().slice(0, 7)
-    const prev = await this.#readStateFile('copilot-usage.json', { month, used: 0 })
-    const used = (prev.month === month ? prev.used : 0) + n
-    await this.#writeStateFile('copilot-usage.json', { month, used })
+    await this.#updateStateFile('copilot-usage.json', { month, used: 0 }, prev => ({
+      month, used: (prev.month === month ? prev.used : 0) + n,
+    }))
   }
 
   async #premiumUsed() {
@@ -216,56 +228,60 @@ export class OrchestraRuntime {
   }
 
   async #appendEvent(ws, ev) {
-    const task = this.#eventsQueue.catch(() => {}).then(async () => {
-      const list = await ws.readMeta('events', [])
-      const next = [...list, { ...ev, at: Date.now(), text: oneLine(ev.text, 200) }].slice(-60)
-      await ws.writeMeta('events', next)
-      this.#emit('event', next.at(-1))
-    })
-    this.#eventsQueue = task
-    return task
+    const event = { ...ev, at: Date.now(), text: oneLine(ev.text, 200) }
+    await ws.updateMeta('events', [], list => [...list, event].slice(-60))
+    this.#emit('event', event)
   }
 
   async #recordTouch(ws, filePath, agentId, role, symbol, meta = {}) {
     let canonical
     try { canonical = await canonicalPath(ws, filePath) } catch { return }
-    const task = this.#touchesQueue.catch(() => {}).then(async () => {
-      const all = await ws.readMeta('touches', {})
+    await ws.updateMeta('touches', {}, all => {
       const file = all[canonical] ?? {}
       const prev = file[agentId]
       const symbols = symbol && !(prev?.symbols ?? []).includes(symbol) ? [...(prev?.symbols ?? []), symbol].slice(-5) : (prev?.symbols ?? [])
       const nextRole = prev?.role === 'edits' ? 'edits' : role
       const next = { ...all, [canonical]: { ...file, [agentId]: { role: nextRole, symbols, label: meta.label, provider: meta.provider, updatedAt: Date.now() } } }
       const keys = Object.keys(next)
-      const trimmed = keys.length > 80 ? Object.fromEntries(keys.slice(-80).map(k => [k, next[k]])) : next
-      await ws.writeMeta('touches', trimmed)
+      return keys.length > 80 ? Object.fromEntries(keys.slice(-80).map(k => [k, next[k]])) : next
     })
-    this.#touchesQueue = task
-    return task
   }
 
   async #effectiveSettings(ws) {
     const local = await ws.readMeta('settings', {})
     const profileName = local.profile ?? this.#config.profile?.name ?? 'balanced'
     const lean = local.lean !== undefined ? Boolean(local.lean) : true
+    // An account removed from the configuration falls back to the CLI's own sign-in.
+    const accounts = Object.fromEntries(Object.entries(local.accounts ?? {})
+      .filter(([provider, name]) => accountsOf(this.#config, provider).some(row => row.name === name)))
     return {
       lean,
       profile: { ...this.#config.profile, name: profileName },
+      accounts,
     }
   }
 
+  settings = async () => this.#effectiveSettings(await workspace(this.#root))
+
+  /** The catalog row a model came from: provider and account. */
+  #rowOf = (providers, { provider, account = DEFAULT_ACCOUNT }) => providers.find(p => p.id === provider && p.account === account)
+
   async setSettings(patch = {}) {
     const ws = await workspace(this.#root, true)
-    const prev = await ws.readMeta('settings', {})
-    const next = { ...prev }
-    if (patch.lean !== undefined) next.lean = Boolean(patch.lean)
-    if (patch.profile !== undefined) {
-      if (!['balanced', 'personal'].includes(patch.profile)) throw new Error('Unknown routing profile')
-      next.profile = patch.profile
+    if (patch.profile !== undefined && !['balanced', 'personal'].includes(patch.profile)) throw new Error('Unknown routing profile')
+    if (patch.account !== undefined) {
+      if (!PROVIDER_ORDER.includes(patch.account?.provider)) throw new Error('Unknown provider')
+      accountOf(this.#config, patch.account.provider, patch.account.name)
     }
-    await ws.writeMeta('settings', next)
-    this.#emit('settings', await this.#effectiveSettings(ws))
-    return this.#effectiveSettings(ws)
+    await ws.updateMeta('settings', {}, prev => ({
+      ...prev,
+      ...(patch.lean !== undefined ? { lean: Boolean(patch.lean) } : {}),
+      ...(patch.profile !== undefined ? { profile: patch.profile } : {}),
+      ...(patch.account ? { accounts: { ...prev.accounts, [patch.account.provider]: patch.account.name } } : {}),
+    }))
+    const settings = await this.#effectiveSettings(ws)
+    this.#emit('settings', settings)
+    return settings
   }
 
   doctor = async (force = false) => {
@@ -280,8 +296,10 @@ export class OrchestraRuntime {
     if (force || !this.#quotas || Date.now() - this.#measured > 900_000) {
       this.#measured = Date.now()
       this.#quotas = (this.#inventory ?? discover(this.#config, this.#root)).then(async providers => {
-        const snap = await quotaSnapshot(providers)
+        const snap = await quotaSnapshot(providers, this.#config)
         await this.#reconcileQuotaBlocks(providers, snap)
+        // The next panel, in any host, starts from this reading instead of from nothing.
+        if (Object.keys(snap).length) await this.#updateStateFile('quotas.json', {}, prev => ({ ...prev, ...snap })).catch(() => {})
         this.#emit('quota', snap)
         return snap
       })
@@ -289,9 +307,14 @@ export class OrchestraRuntime {
     return this.#quotas
   }
 
+  async #lastQuotas() {
+    const hour = Date.now() - 3_600_000
+    return Object.fromEntries(Object.entries(await this.#readStateFile('quotas.json', {})).filter(([, quota]) => quota?.at > hour))
+  }
+
   async #reconcileQuotaBlocks(providers, snap) {
     const now = Date.now()
-    for (const p of ['codex', 'copilot']) {
+    for (const p of providers.filter(row => ['codex', 'copilot'].includes(row.id)).map(row => row.key)) {
       const q = snap[p]
       if (!q) continue
       const full = q.windows?.find(w => w.percentUsed >= 100 && w.resetsAt && Date.parse(w.resetsAt) > now)
@@ -305,9 +328,9 @@ export class OrchestraRuntime {
         })
       }
     }
-    const agyQuota = snap.agy
-    const agyModels = providers.find(p => p.id === 'agy')?.models ?? []
-    if (agyQuota?.groups && agyModels.length) {
+    for (const { key: agyKey, models: agyModels } of providers.filter(p => p.id === 'agy')) {
+      const agyQuota = snap[agyKey]
+      if (!agyQuota?.groups || !agyModels.length) continue
       await this.#changeBlocks(blocks => {
         const next = { ...blocks }
         for (const g of agyQuota.groups) {
@@ -315,7 +338,7 @@ export class OrchestraRuntime {
           const full = g.windows.filter(w => w.percentUsed >= 100 && w.resetsAt && Date.parse(w.resetsAt) > now)
           const last = full.map(w => Date.parse(w.resetsAt)).sort((a, b) => b - a)[0]
           for (const m of matching) {
-            const key = `agy:${m.id}`
+            const key = `${agyKey}:${m.id}`
             if (last !== undefined) {
               const w = full.find(x => Date.parse(x.resetsAt) === last)
               next[key] = { reason: `${g.name}: ${w.kind} limit used up`, until: last, kind: 'limit', at: now }
@@ -329,7 +352,7 @@ export class OrchestraRuntime {
     }
   }
 
-  route = async (args = {}, launch = false) => {
+  route = async (args = {}, launch = false, excludedProviders = []) => {
     if (args.provider !== undefined && !PROVIDER_ORDER.includes(args.provider)) throw new Error('Unknown provider')
     if (args.kind !== undefined && !KINDS.includes(args.kind)) throw new Error('Unknown task kind')
     if (args.tier !== undefined && !TIERS.includes(args.tier)) throw new Error('Unknown task tier')
@@ -340,21 +363,32 @@ export class OrchestraRuntime {
     for (const key of ['contextTokens', 'maxOutputTokens']) {
       if (args[key] !== undefined && (!Number.isSafeInteger(args[key]) || args[key] < 0)) throw new Error('Invalid token estimate')
     }
+    if (args.account !== undefined) {
+      if (!args.provider) throw new Error('Name the provider of that account')
+      accountOf(this.#config, args.provider, args.account)
+    }
     const ws = await workspace(this.#root)
-    const [providers, runs, blocks, settings] = await Promise.all([this.doctor(), ws.items('runs', 200), this.#readBlocks(), this.#effectiveSettings(ws)])
+    const [rows, runs, blocks, settings] = await Promise.all([this.doctor(), ws.items('runs', 200), this.#readBlocks(), this.#effectiveSettings(ws)])
+    // The router sees one account per provider: the one named, or the active one of this project.
+    const accountFor = id => (id === args.provider && args.account) || settings.accounts[id] || DEFAULT_ACCOUNT
+    const providers = rows.filter(row => row.account === accountFor(row.id))
+    const own = key => {
+      const row = providers.find(p => key === p.key || key.startsWith(`${p.key}:`))
+      return row ? [row.id + key.slice(row.key.length)] : []
+    }
     const history = {}
-    for (const run of runs) {
-      if (!['failed', 'done'].includes(run.status)) continue
-      const key = `${run.provider}:${run.requestedModel ?? run.model}:${run.tier}`
+    const outcomes = runs.filter(finished).sort((a, b) => (a.finishedAt ?? 0) - (b.finishedAt ?? 0))
+    for (const run of outcomes) {
+      const key = `${modelKey(run)}:${run.tier}`
       const stat = history[key] ??= { runs: 0, failures: 0, accepted: 0, rejected: 0, blockedUntil: 0 }
       stat.runs++
       if (run.status === 'failed') stat.failures++
       if (run.feedback === 'accepted') stat.accepted++
       if (run.feedback === 'rejected') stat.rejected++
     }
-    const latest = new Map(runs.filter(run => ['failed', 'done'].includes(run.status)).map(run => [`${run.provider}:${run.requestedModel ?? run.model}`, run]))
+    const latest = new Map(outcomes.filter(run => (run.account ?? DEFAULT_ACCOUNT) === accountFor(run.provider)).map(run => [modelKey(run), run]))
     const blocked = new Set([
-      ...Object.keys(blocks),
+      ...Object.keys(blocks).flatMap(own),
       ...[...latest.entries()].filter(([, run]) => run.status === 'failed' && run.refused && Date.now() - run.finishedAt < 900_000).map(([k]) => k),
     ])
     const profile = { ...settings.profile, billing: { ...settings.profile?.billing } }
@@ -364,11 +398,13 @@ export class OrchestraRuntime {
         for (const model of provider.models) profile.billing[`${provider.id}:${model.id}`] = 'metered'
       }
     }
-    const quota = args.refreshUsage ? await this.usage(true) : launch ? await this.usage() : await this.#quotas
+    const measured = (args.refreshUsage ? await this.usage(true) : launch ? await this.usage() : await this.#quotas) ?? await this.#lastQuotas()
+    const quota = Object.fromEntries(providers.map(p => [p.id, measured[p.key]]).filter(([, usage]) => usage))
+    const eligibleProviders = launch && args.write !== true ? SUPPORTED_READ_MODES : PROVIDER_ORDER
     const result = chooseRoute(providers.flatMap(p => p.models), {
       ...args,
-      host: PROVIDER_ORDER.includes(this.#host) ? this.#host : undefined,
-      eligibleProviders: launch && args.write !== true ? SUPPORTED_READ_MODES : PROVIDER_ORDER,
+      host: !excludedProviders.length && PROVIDER_ORDER.includes(this.#host) ? this.#host : undefined,
+      eligibleProviders: eligibleProviders.filter(id => !excludedProviders.includes(id)),
     }, { profile, usage: quota, history, blocked: [...blocked] })
     return { ...result, laya: !launch && await layaShadow(this.#config.laya, args.summary, result) || undefined }
   }
@@ -381,8 +417,8 @@ export class OrchestraRuntime {
       listClaims(ws), ws.readMeta('snapshot', null), this.#readBlocks(),
       this.#effectiveSettings(ws), ws.chats(30), ws.readMeta('ui', null), this.#premiumUsed(),
     ])
-    const quota = (await this.#quotas) ?? {}
-    const claudeLive = snapshot && snapshot.updatedAt && Date.now() - snapshot.updatedAt < 10 * 60_000 ? snapshot : null
+    const quota = { ...await this.#lastQuotas(), ...await this.#quotas }
+    const claudeLive = snapshot && snapshot.updatedAt && Date.now() - snapshot.updatedAt < 10 * 60_000 && (!snapshot.pid || alive(snapshot.pid)) ? snapshot : null
     let recoveredQueued = false
     const mergedRuns = await Promise.all(runs.map(async ({ pid, ...run }) => {
       const status = runStatus({ ...run, pid })
@@ -401,7 +437,7 @@ export class OrchestraRuntime {
     }))
     let liveBoard = board
     if (recoveredQueued) {
-      await this.#writeBoardLocked(ws).catch(() => {})
+      await writeBoard(ws).catch(() => {})
       liveBoard = (await ws.board().catch(() => board)) ?? board
     }
     const hydratedRuns = await Promise.all(mergedRuns.map(async run => ({
@@ -418,14 +454,17 @@ export class OrchestraRuntime {
       concurrency: this.#concurrencyStatus(),
       providers: providers.filter(p => p.status !== 'missing').map(p => ({
         ...p,
+        ...(p.account !== DEFAULT_ACCOUNT && p.status === 'unavailable' ? { login: loginCommand(this.#config, p.id, p.account) } : {}),
+        isActive: p.account === (settings.accounts[p.id] ?? DEFAULT_ACCOUNT),
         modelCount: p.models.length,
         available: p.models.filter(m => !m.blocked).length,
         models: p.models,
-        quota: quota[p.id] ?? (p.id === 'copilot' ? { windows: [], credits: `${premium} premium requests this month (counted)`, source: 'orchestra counter', at: Date.now() } : undefined),
+        quota: quota[p.key] ?? (p.key === 'copilot' ? { windows: [], credits: `${premium} premium requests this month (counted)`, source: 'orchestra counter', at: Date.now() } : undefined),
       })),
       blocks,
       runs: hydratedRuns,
-      claude: claudeLive,
+      // The session's own home tells which account its live limits belong to.
+      claude: claudeLive && { ...claudeLive, home: undefined, account: accountsOf(this.#config, 'claude').find(row => row.home === (claudeLive.home || undefined))?.name },
       groups,
       claims,
       touches,
@@ -434,6 +473,20 @@ export class OrchestraRuntime {
       board: liveBoard,
       chats,
     }
+  }
+
+  handoff = async ({ action = 'read', from, budget, readers, goal, decisions, done, next, files } = {}) => {
+    if (action === 'save') return saveCheckpoint(await workspace(this.#root, true), { host: this.#host, goal, decisions, done, next, files })
+    if (action === 'read') {
+      const ws = await workspace(this.#root)
+      const { accounts } = await this.#effectiveSettings(ws)
+      const home = Object.fromEntries(Object.entries(accounts).flatMap(([id, name]) => {
+        const folder = accountOf(this.#config, id, name).home
+        return folder ? [[id, id === 'agy' ? join(folder, '.gemini') : folder]] : []
+      }))
+      return buildHandoff(ws, { host: this.#host, from, budget, readers, home })
+    }
+    throw new Error('Unknown handoff action')
   }
 
   #concurrencyStatus() {
@@ -467,12 +520,11 @@ export class OrchestraRuntime {
     if (action === 'group') {
       const name = oneLine(input.group, 40)
       if (!name || !input.text?.trim()) throw new Error('Group action requires group and text')
-      const groups = await ws.readMeta('groups', {})
-      groups[name] = oneLine(input.text, 160)
-      await ws.writeMeta('groups', groups)
-      await this.#writeBoardLocked(ws)
+      const goal = oneLine(input.text, 160)
+      await ws.updateMeta('groups', {}, groups => ({ ...groups, [name]: goal }))
+      await writeBoard(ws)
       this.#emit('board', { action: 'group', group: name })
-      return { ok: true, group: name, goal: groups[name] }
+      return { ok: true, group: name, goal }
     }
     if (action === 'post' && input.text !== undefined) {
       if (typeof input.text !== 'string' || !input.text.trim() || input.text.length > 4000) {
@@ -488,9 +540,8 @@ export class OrchestraRuntime {
         at: Date.now(),
       }
       await ws.save('notes', runId(), note)
-      await ws.pushInbox({ kind: 'note', ...note }).catch(() => {})
       await this.#appendEvent(ws, { kind: 'note', ...note })
-      await this.#writeBoardLocked(ws)
+      await writeBoard(ws)
       this.#emit('note', note)
     }
     const [boardText, notes, groups, claims, touches] = await Promise.all([
@@ -499,43 +550,12 @@ export class OrchestraRuntime {
     return { board: boardText, notes, groups, claims, touches }
   }
 
-  async #writeBoardLocked(ws, overlayRun) {
-    const current = await ws.board()
-    if (current && !current.startsWith('# Orchestra board\n\nPortable Orchestra')) return
-    const [diskRuns, notes, groups] = await Promise.all([ws.items('runs', 100), ws.items('notes', 30), ws.readMeta('groups', {})])
-    const runs = overlayRun ? [...diskRuns.filter(r => r.id !== overlayRun.id), overlayRun] : diskRuns
-    const groupLines = Object.entries(groups).map(([name, goal]) => `- **${oneLine(name, 40)}**: ${oneLine(goal, 140)}`)
-    const body = runs.map(run =>
-      `- ${runStatus(run)} · ${oneLine(run.label)} · ${run.provider}:${run.model} · ${run.id}${run.doing ? ` — ${oneLine(run.doing, 80)}` : ''}${run.report ? ` · ${run.report}` : ''}`,
-    )
-    const claims = runs
-      .filter(run => ['running', 'queued'].includes(runStatus(run)))
-      .flatMap(run => run.files.map(file => `- ${oneLine(file)} · ${oneLine(run.label)}`))
-    const messages = notes.map(note => `- ${oneLine(note.from)} → ${oneLine(note.to)}: ${oneLine(note.text, 500)}`)
-    const sections = [
-      '# Orchestra board',
-      '',
-      'Portable Orchestra',
-      '',
-      ...(groupLines.length ? ['## Groups', ...groupLines, ''] : []),
-      '## Agents',
-      body.join('\n'),
-      '',
-      '## Claimed files',
-      claims.join('\n'),
-      '',
-      '## Notes',
-      messages.join('\n'),
-      '',
-    ]
-    await atomicWrite(join(ws.dir, 'BOARD.md'), sections.join('\n'))
-  }
-
-  #canLaunchNow(providerId) {
+  #canLaunchNow(slotKey) {
+    const [providerId] = slotKey.split('@')
     const maxTotal = this.#config.concurrency?.total ?? DEFAULT_CONCURRENCY.total
     const maxPer = this.#config.concurrency?.[providerId] ?? this.#config.concurrency?.perProvider ?? DEFAULT_CONCURRENCY[providerId] ?? DEFAULT_CONCURRENCY.perProvider
     const total = [...this.#activeByProvider.values()].reduce((s, n) => s + n, 0)
-    const mine = this.#activeByProvider.get(providerId) ?? 0
+    const mine = this.#activeByProvider.get(slotKey) ?? 0
     return total < maxTotal && mine < maxPer
   }
 
@@ -551,25 +571,33 @@ export class OrchestraRuntime {
     else this.#activeByProvider.set(providerId, prev - 1)
   }
 
-  #waitForSlot(run, acquired) {
-    if (acquired || this.#tryAcquireSlot(run.provider)) return Promise.resolve(true)
+  #waitForSlot(ws, run, acquired, deadline) {
+    if (acquired || this.#tryAcquireSlot(accountKey(run.provider, run.account))) return Promise.resolve(true)
     return new Promise(resolve => {
+      const clear = () => {
+        clearInterval(poll)
+        clearTimeout(timeout)
+        this.#children.delete(run.id)
+      }
       const entry = {
-        providerId: run.provider,
+        providerId: accountKey(run.provider, run.account),
         cancelled: false,
         started: false,
         start: () => {
           entry.started = true
-          this.#children.delete(run.id)
+          clear()
           resolve(true)
         },
       }
-      this.#children.set(run.id, () => {
-        if (entry.started) return
+      const cancel = () => {
+        if (entry.started || entry.cancelled) return
         entry.cancelled = true
-        this.#children.delete(run.id)
+        clear()
         resolve(false)
-      })
+      }
+      const poll = setInterval(() => void access(ws.marker('stop', run.id)).then(cancel).catch(() => {}), 750)
+      const timeout = deadline === undefined ? undefined : setTimeout(cancel, Math.max(0, deadline - Date.now()))
+      this.#children.set(run.id, cancel)
       this.#queue.push(entry)
     })
   }
@@ -589,7 +617,7 @@ export class OrchestraRuntime {
     const [notes, runs, groups, claims, settings] = await Promise.all([
       ws.items('notes', 15), ws.items('runs', 30), ws.readMeta('groups', {}), listClaims(ws), this.#effectiveSettings(ws),
     ])
-    const held = claims.filter(c => c.id !== run.id).map(c => `${c.file ?? c.hash.slice(0, 8)} (${c.label ?? c.id})`)
+    const held = claims.filter(c => c.id !== run.id && c.file).map(c => `${c.file} (${c.label ?? c.id})`)
     const live = runs.filter(r => r.id !== run.id && runStatus(r) === 'running').map(r => `${r.label} [${r.provider}] ${oneLine(r.task, 70)}`)
     const line = n => `${n.from}${n.to ? ` -> ${n.to}` : ''}: ${n.text}`
     const mine = notes.filter(n => n.to === run.label || n.to === run.group).map(line)
@@ -613,6 +641,13 @@ export class OrchestraRuntime {
     return parts.filter(Boolean).join('\n\n')
   }
 
+  async #validateReviewer(reviewer, author) {
+    if (reviewer === author) throw new Error('Reviewer must use a different provider from the author')
+    if (!SUPPORTED_READ_MODES.includes(reviewer)) throw new Error(`Reviewer ${reviewer} has no read-only mode`)
+    const decision = await this.route({ provider: reviewer, kind: 'review', tier: 'medium', write: false }, true)
+    if (!runnable(decision.selected)) throw new Error(`Reviewer ${reviewer} has no eligible unblocked model`)
+  }
+
   start = async (args, onActivity) => {
     if (process.env.ORCHESTRA_CHILD === '1') throw new Error('Nested Orchestra delegation is disabled')
     if (typeof args.task !== 'string' || !args.task.trim() || args.task.length > 24_000) throw new Error('Supply a bounded task brief')
@@ -628,26 +663,29 @@ export class OrchestraRuntime {
     if (decision.action === 'stay') throw new Error('Keep the small task in the host or explicitly select a provider')
     if (!decision.selected) {
       const alternative = decision.alternatives[0]?.model
-      throw new Error(`No eligible model. ${decision.excluded.slice(0, 4).join('; ')}${alternative ? `. Available alternative: ${alternative.provider}:${alternative.id}` : ''}`)
+      const used = args.provider && (args.account ?? (await this.settings()).accounts[args.provider] ?? DEFAULT_ACCOUNT)
+      const others = args.provider ? accountsOf(this.#config, args.provider).map(row => row.name).filter(name => name !== used) : []
+      throw new Error(`No eligible model. ${others.length ? `Other ${args.provider} accounts, if the person wants to use one: ${others.join(', ')}. ` : ''}${decision.excluded.slice(0, 4).join('; ')}${alternative ? `. Available alternative: ${alternative.provider}:${alternative.id}` : ''}`)
     }
     const { model, effort, reason, estimatedUsd, priceSource } = decision.selected
     if (decision.selected.billing === 'unknown') throw new Error('Declare the billing mode for this CLI or model before delegating.')
     if (decision.selected.billing === 'metered') throw new Error('Metered CLI routes are estimate-only. A token quote does not cap a CLI run.')
+    if (args.review !== undefined) await this.#validateReviewer(args.review, model.provider)
 
-    const provider = (await this.doctor()).find(p => p.id === model.provider)
+    const provider = this.#rowOf(await this.doctor(), model)
     const ws = await workspace(this.#root, true)
     const id = runId()
     const label = oneLine(args.label ?? `${model.provider} task`, 80)
-    const group = oneLine(args.group ?? autoGroup(model.provider, args.write === true), 40)
+    const group = oneLine(args.group ?? (args.write ? 'Build' : 'Research'), 40)
     const release = await claimPaths(ws, files, id, { label })
     const reportPath = ws.path('reports', id)
     const rawPath = join(ws.dir, 'reports', `.${id}.output`)
-    const acquired = this.#tryAcquireSlot(model.provider)
+    const acquired = this.#tryAcquireSlot(accountKey(model.provider, model.account))
     const queued = !acquired
     const run = {
-      id, pid: process.pid, provider: model.provider, model: model.id, requestedModel: model.id,
+      id, pid: process.pid, provider: model.provider, account: model.account, model: model.id, requestedModel: model.id,
       effort: effort ?? 'default', reason, estimatedUsd, priceSource, files,
-      group, label, tier: args.tier ?? 'medium',
+      group, label, tier: args.tier ?? 'medium', kind: args.kind,
       status: queued ? 'queued' : 'running',
       doing: queued ? 'queued (concurrency guard)' : 'starting',
       startedAt: Date.now(),
@@ -655,97 +693,62 @@ export class OrchestraRuntime {
       review: args.review,
     }
     try {
-      await this.#writeBoardLocked(ws, run)
       await ws.save('runs', id, run)
+      await writeBoard(ws, run)
       await this.#appendEvent(ws, { kind: 'spawn', from: this.#host, to: label, text: `${PROVIDER_NAMES[model.provider]} · ${model.id} · ${oneLine(args.task, 80)}` })
       this.#emit('run', run)
     } catch (error) {
-      if (acquired) { this.#releaseSlot(model.provider); this.#pumpQueue() }
+      if (acquired) { this.#releaseSlot(accountKey(model.provider, model.account)); this.#pumpQueue() }
       await release()
       throw error
     }
 
-    const done = this.#runDelegated(ws, provider, run, args, reportPath, rawPath, release, onActivity, !args.model && !args.provider, acquired)
+    const done = this.#runDelegated(ws, provider, run, args, reportPath, rawPath, release, onActivity, acquired)
     return { run: { ...run }, done }
   }
 
-  async #runDelegated(ws, provider, run, args, reportPath, rawPath, release, onActivity, autoSelected, acquired) {
-    const proceed = await this.#waitForSlot(run, acquired)
+  async #runDelegated(ws, provider, run, args, reportPath, rawPath, release, onActivity, acquired) {
+    const proceed = await this.#waitForSlot(ws, run, acquired)
 
     const trail = []
     if (!proceed) {
       run.status = 'stopped'
       run.detail = 'stopped while queued'
       run.finishedAt = Date.now()
+      await unlink(ws.marker('stop', run.id)).catch(() => {})
       await release()
-      await this.#writeBoardLocked(ws, run)
       await ws.save('runs', run.id, run)
+      await writeBoard(ws, run)
       this.#emit('run', run)
       return run
     }
 
+    const slot = { provider: accountKey(run.provider, run.account) }
     try {
       run.status = 'running'
       run.doing = 'starting'
       await ws.save('runs', run.id, run)
       this.#emit('run', run)
 
-      const prompt = await this.#buildExternalPrompt(ws, args, run, relative(ws.root, rawPath), false)
-      const attempt = async (attemptModel, attemptEffort) => {
-        const command = argvFor({
-          provider: run.provider,
-          model: attemptModel,
-          effort: effortInName(attemptModel) ? undefined : attemptEffort,
-          write: args.write === true,
-          fast: args.fast,
-        }, prompt, rawPath)
-        return this.#execute(provider.path, command.slice(1), ws, run, trail, onActivity)
-      }
-
-      let result = await attempt(run.model, run.effort === 'default' ? undefined : run.effort)
-      let raw = ['codex', 'junie'].includes(run.provider) ? (await ws.output(rawPath).catch(() => undefined)) ?? '' : ''
-      let report = (raw.slice(0, 524_288) || result.final || result.text).trim()
-      let failed = result.stopped || Boolean(result.error) || !report
-      let refusedKind
-      if (failed && !result.stopped) {
-        refusedKind = await this.#recordBlock(run.provider, run.model, `${result.error}\n${result.stderr ?? ''}`)
-      }
-
-      // Single fallback retry on sibling model when safe (no edits made yet).
-      if (refusedKind === 'model' && !args.retried && (args.allowFallback || autoSelected) && !result.editedAny) {
-        const nextModel = await this.#pickFallback(run.provider, run.model, args.tier ?? 'medium')
-        if (nextModel && nextModel.id !== run.model) {
-          const prev = run.model
-          run.model = nextModel.id
-          run.effort = effortInName(nextModel.id) ?? (nextModel.efforts.includes(run.effort) ? run.effort : 'default')
-          run.retriedFrom = prev
-          run.doing = `retrying on ${nextModel.id}`
-          await ws.save('runs', run.id, run)
-          await this.#appendEvent(ws, { kind: 'note', from: run.label, text: `${prev} refused, retrying on ${nextModel.id}` })
-          this.#emit('run', run)
-          result = await attempt(run.model, run.effort === 'default' ? undefined : run.effort)
-          raw = ['codex', 'junie'].includes(run.provider) ? (await ws.output(rawPath).catch(() => undefined)) ?? '' : ''
-          report = (raw.slice(0, 524_288) || result.final || result.text).trim()
-          failed = result.stopped || Boolean(result.error) || !report
-          if (failed && !result.stopped) await this.#recordBlock(run.provider, run.model, `${result.error}\n${result.stderr ?? ''}`)
-        }
-      }
+      const { result, output: report, refusal } = await this.#runAttempts(ws, provider, run, args, rawPath, slot, trail, {
+        allowFallback: args.allowFallback === true || (!args.model && !args.provider), onActivity,
+      })
 
       run.status = result.stopped ? 'stopped' : result.error || !report ? 'failed' : 'done'
-      run.refused = run.status === 'failed' && (REFUSAL_RE.test(result.error) || (run.provider === 'codex' && codexModelRefused(result.error)))
+      run.refused = run.status === 'failed' && Boolean(refusal)
       run.detail = oneLine(result.error || (!report ? 'No final report' : ''), 240)
       run.report = relative(ws.root, reportPath)
       run.tokens = Number.isSafeInteger(result.tokens) && result.tokens >= 0 ? result.tokens : undefined
       run.sessionId = result.sessionId
       run.doing = run.status === 'done' ? 'done' : `${run.status}${run.detail ? `: ${oneLine(run.detail, 60)}` : ''}`
-      if (result.premium) await this.#countPremium(result.premium)
 
       await atomicWrite(reportPath, [
         `# ${run.label} — ${run.status}`,
         '',
-        `- Agent: ${PROVIDER_NAMES[run.provider]} · ${run.model} · effort ${run.effort}`,
+        `- Agent: ${PROVIDER_NAMES[run.provider]}${run.account ? ` (account ${run.account})` : ''} · ${run.model} · effort ${run.effort}`,
         `- Group: ${run.group} · asked by ${this.#host} · for ${run.reportTo}`,
         ...(run.retriedFrom ? [`- Retried from: ${run.retriedFrom}`] : []),
+        ...(run.switchedFrom ? [`- Continued from: ${run.switchedFrom}`] : []),
         ...(run.detail ? [`- Detail: ${run.detail}`] : []),
         '',
         '## Task',
@@ -773,7 +776,6 @@ export class OrchestraRuntime {
           at: Date.now(),
         }
         await ws.save('notes', runId(), summaryNote)
-        await ws.pushInbox({ kind: 'note', ...summaryNote }).catch(() => {})
       }
       await this.#appendEvent(ws, {
         kind: 'done',
@@ -782,17 +784,25 @@ export class OrchestraRuntime {
         text: `${run.status}, report ${fileName(run.report)}`,
       })
 
-      if (args.review && args.review !== run.provider && run.status === 'done') {
-        void this.start({
-          provider: args.review,
-          write: false,
-          tier: 'medium',
-          kind: 'review',
-          group: run.group,
-          label: `review-${run.label}`,
-          reportTo: run.reportTo,
-          task: `Review the work of "${run.label}" (${run.provider}:${run.model}). Read ${run.report}${args.files?.length ? ` and files ${args.files.join(', ')}` : ''}. Verify correctness, clean code/domain standards, and tests. Post verdict TO ${run.label}: ...`,
-        }).catch(() => {})
+      if (args.review && run.status === 'done') {
+        try {
+          if (args.review === run.provider) throw new Error('Reviewer must use a different provider from the author')
+          await this.start({
+            provider: args.review,
+            write: false,
+            tier: 'medium',
+            kind: 'review',
+            group: run.group,
+            label: `review-${run.label}`,
+            reportTo: run.reportTo,
+            task: `Review the work of "${run.label}" (${run.provider}:${run.model}). Read ${run.report}${args.files?.length ? ` and files ${args.files.join(', ')}` : ''}. Verify correctness, clean code/domain standards, and tests. Post verdict TO ${run.label}: ...`,
+          })
+        } catch (error) {
+          const note = { from: run.label, to: run.reportTo, text: `Review could not start on ${args.review}: ${oneLine(error.message, 140)}`, at: Date.now() }
+          await ws.save('notes', runId(), note)
+          await this.#appendEvent(ws, { kind: 'note', ...note })
+          this.#emit('note', note)
+        }
       }
     } catch (error) {
       run.status = 'failed'
@@ -803,24 +813,133 @@ export class OrchestraRuntime {
       try {
         await Promise.all([rawPath, ws.marker('stop', run.id), ws.marker('activity', run.id)].map(p => unlink(p).catch(() => {})))
         await release()
-        // Write BOARD.md overlay BEFORE saving the terminal run state so readers never see status=done with a stale board.
-        await this.#writeBoardLocked(ws, run)
         await ws.save('runs', run.id, run)
+        await writeBoard(ws, run)
         this.#emit('run', run)
       } finally {
-        this.#releaseSlot(run.provider)
+        if (slot.provider) this.#releaseSlot(slot.provider)
         this.#pumpQueue()
       }
     }
     return run
   }
 
-  async #pickFallback(providerId, refusedId, tier) {
-    const models = (await this.doctor()).find(p => p.id === providerId)?.models ?? []
-    const open = models.filter(m => !m.blocked && m.id !== refusedId && !(providerId === 'agy' && m.id.startsWith('gemini-3.8-flash')))
-    const preferred = (FALLBACK_FIRST[providerId] ?? []).map(id => open.find(m => m.id === id)).find(Boolean)
-    if (preferred) return preferred
-    return open.find(m => m.id.includes(tier === 'complex' ? 'high' : tier === 'small' ? 'low' : 'medium')) ?? open[0]
+  async #runAttempts(ws, provider, run, args, rawPath, slot, trail, options) {
+    const deadline = Date.now() + this.#config.timeoutMinutes * 60_000
+    const edited = new Set()
+    const stopRequested = () => access(ws.marker('stop', run.id)).then(() => true, () => false)
+    let task = args.task
+    let sessionId = options.sessionId
+    for (;;) {
+      const context = sessionId ? '' : (options.context ?? '')
+      const prompt = await this.#buildExternalPrompt(ws, { ...args, task: context + task }, run, relative(ws.root, rawPath), options.chat)
+      // Last thing before the launch: a stop that arrives while the prompt is built counts too.
+      if (await stopRequested()) return { result: { stopped: true, error: 'stopped' }, output: '', sessionId }
+      const timeout = deadline - Date.now()
+      if (timeout <= 0) return { result: { error: 'time limit exceeded' }, output: '', sessionId }
+      const command = argvFor({
+        provider: run.provider,
+        model: run.requestedModel,
+        effort: effortInName(run.requestedModel) || run.effort === 'default' ? undefined : run.effort,
+        write: args.write === true,
+        fast: args.fast,
+        sessionId,
+        persistSession: options.chat,
+      }, prompt, rawPath)
+      const startedAt = Date.now()
+      const result = await this.#execute(provider.path, command.slice(1), ws, run, trail, options.onActivity, options.onDelta, timeout)
+      if (result.premium && !run.account) await this.#countPremium(result.premium)
+      for (const file of result.edited) edited.add(file)
+      const raw = ['codex', 'junie'].includes(run.provider) ? (await ws.output(rawPath).catch(() => undefined)) ?? '' : ''
+      const output = (raw.slice(0, 524_288) || result.final || result.text).trim()
+      const refusal = !result.stopped && (result.error || !output)
+        ? await this.#recordBlock(run.provider, run.requestedModel, `${result.error}\n${result.stderr ?? ''}`, run.account)
+        : undefined
+      if (!refusal || !options.allowFallback || run.switchedFrom) return { result, output, refusal, sessionId }
+
+      const crossing = refusal.scope === 'provider' || refusal.kind === 'limit'
+      let next
+      if (crossing) {
+        const { tier, kind, write, contextTokens, maxOutputTokens } = args
+        const decision = await this.route({ tier, kind, write, contextTokens, maxOutputTokens }, true, [run.provider])
+        const choices = [decision.selected, ...decision.alternatives].filter(runnable)
+        next = choices.find(row => row.model.provider !== args.review) ?? choices[0]
+      } else if (!options.chat && !run.retriedFrom && !args.retried && !result.editedAny) {
+        next = await this.#pickFallback(run, args)
+      }
+      if (!next) return { result, output, refusal, sessionId }
+      // Choosing the next model takes a while, and the person may have stopped the run meanwhile.
+      if (await stopRequested()) return { result: { ...result, stopped: true, error: 'stopped' }, output, sessionId }
+
+      const previous = modelKey(run)
+      const attemptId = runId()
+      await ws.save('runs', attemptId, {
+        id: attemptId, attemptOf: run.id, label: run.label, group: run.group, provider: run.provider, account: run.account,
+        model: run.model, requestedModel: run.requestedModel, tier: run.tier, kind: run.kind, effort: run.effort,
+        files: [], status: 'failed', refused: true, detail: refusal.reason, startedAt, finishedAt: Date.now(),
+      })
+      await unlink(rawPath).catch(error => { if (error.code !== 'ENOENT') throw error })
+      if (crossing) {
+        task = continuation({
+          task: args.task, from: previous, to: `${next.model.provider}:${next.model.id}`, reason: refusal.reason,
+          trail, edited: [...edited], partial: output,
+        })
+        run.switchedFrom = previous
+        provider = this.#rowOf(await this.doctor(), next.model)
+        this.#releaseSlot(slot.provider)
+        slot.provider = undefined
+        if (this.#tryAcquireSlot(provider.key)) slot.provider = provider.key
+        this.#pumpQueue()
+      } else {
+        run.retriedFrom = run.requestedModel
+      }
+      sessionId = undefined
+      run.provider = next.model.provider
+      run.account = next.model.account
+      run.model = next.model.id
+      run.requestedModel = next.model.id
+      run.effort = next.effort ?? 'default'
+      if (crossing) {
+        run.reason = next.reason
+        run.estimatedUsd = next.estimatedUsd
+        run.priceSource = next.priceSource
+        run.activity = undefined
+      }
+      run.status = slot.provider ? 'running' : 'queued'
+      run.doing = slot.provider ? `continuing on ${modelKey(run)}` : `queued for ${run.provider} continuation`
+      await ws.save('runs', run.id, run)
+      await writeBoard(ws, run)
+      await this.#appendEvent(ws, { kind: 'note', from: run.label, text: `${previous} refused, continuing on ${modelKey(run)}` })
+      this.#emit('run', run)
+      if (!slot.provider) {
+        if (!await this.#waitForSlot(ws, run, false, deadline)) {
+          const stopped = Date.now() < deadline
+          return { result: { stopped, error: stopped ? 'stopped while queued' : 'time limit exceeded' }, output: '' }
+        }
+        slot.provider = accountKey(run.provider, run.account)
+        run.status = 'running'
+        run.doing = `continuing on ${modelKey(run)}`
+        await ws.save('runs', run.id, run)
+        await writeBoard(ws, run)
+        this.#emit('run', run)
+      }
+    }
+  }
+
+  /** Another model of the same account. It goes through the router, so the profile and billing rules hold. */
+  async #pickFallback(run, { kind, write, contextTokens, maxOutputTokens }) {
+    const { provider, account, tier, requestedModel } = run
+    const models = this.#rowOf(await this.doctor(), run)?.models ?? []
+    const open = id => id !== requestedModel && models.some(m => m.id === id && !m.blocked)
+    const request = { provider, account: account ?? DEFAULT_ACCOUNT, tier, kind, write, contextTokens, maxOutputTokens }
+    const { selected, alternatives } = await this.route(request, true)
+    const suggested = [selected, ...alternatives].filter(row => row?.model.provider === provider).map(row => row.model.id)
+    // Any open model beats failing: the ones for this tier first, then the rest.
+    for (const model of new Set([...(FALLBACK_FIRST[provider] ?? []), ...suggested, ...models.map(m => m.id)])) {
+      if (!open(model)) continue
+      const { selected: route } = await this.route({ ...request, model }, true)
+      if (runnable(route)) return route
+    }
   }
 
   /**
@@ -852,29 +971,43 @@ export class OrchestraRuntime {
     if (write && !files.length) throw new Error('Write mode requires explicit file scope (files)')
 
     const providerReq = args.provider ?? thread.provider
+    const autoSelected = !args.model && (args.provider === 'auto' || (!args.provider && (thread.autoSelected ?? !thread.provider)))
     const routeReq = {
       provider: providerReq === 'auto' ? undefined : providerReq,
+      account: args.account ?? (providerReq === thread.provider ? thread.pinnedAccount : undefined),
       model: args.model ?? (providerReq === thread.provider ? thread.model : undefined),
-      effort: args.effort ?? thread.effort,
+      effort: args.effort ?? (providerReq === thread.provider && thread.effort !== 'default' ? thread.effort : undefined),
       tier: args.tier ?? 'medium',
       kind: args.kind ?? 'research',
       write,
     }
-    const decision = await this.route(routeReq, true)
-    const picked = decision.selected ?? decision.alternatives[0]
+    let decision = await this.route(routeReq, true)
+    // What the last turn used is out of quota: an automatic chat goes on elsewhere, like a run does.
+    if (!decision.selected && autoSelected && !args.account && thread.messages.length) {
+      const { tier, kind } = routeReq
+      const elsewhere = await this.route({ tier, kind, write }, true, [thread.provider])
+      if (runnable(elsewhere.selected)) decision = elsewhere
+    }
+    const picked = decision.selected
     if (!picked) throw new Error(`No eligible model. ${decision.excluded.slice(0, 3).join('; ')}`)
     if (picked.billing === 'unknown') throw new Error(`Declare billing for ${picked.model.provider} before running.`)
     if (picked.billing === 'metered') throw new Error('Metered CLI routes are blocked from unbudgeted execution.')
 
-    const provider = (await this.doctor()).find(p => p.id === picked.model.provider)
-    const canResume = Boolean(thread.sessionId && thread.provider === picked.model.provider && SUPPORTS_RESUME.has(picked.model.provider))
+    const provider = this.#rowOf(await this.doctor(), picked.model)
+    const canResume = Boolean(thread.sessionId && thread.provider === picked.model.provider && thread.account === picked.model.account && SUPPORTS_RESUME.has(picked.model.provider))
+    const previousMessages = thread.messages
     thread = {
       ...thread,
       provider: picked.model.provider,
+      account: picked.model.account,
+      // An account name belongs to one provider: it does not follow the chat to another.
+      pinnedAccount: !routeReq.provider || routeReq.provider === picked.model.provider ? routeReq.account : undefined,
       model: picked.model.id,
-      effort: picked.effort ?? thread.effort ?? 'default',
+      effort: picked.effort ?? 'default',
       write,
       files,
+      autoSelected,
+      sessionId: canResume ? thread.sessionId : undefined,
       updatedAt: Date.now(),
       messages: [...thread.messages, { id: runId(), role: 'user', text: message, at: Date.now() }],
     }
@@ -883,84 +1016,79 @@ export class OrchestraRuntime {
     const release = await claimPaths(ws, write ? files : [], id, { label: `chat:${thread.title}` })
     const rawPath = join(ws.dir, 'reports', `.${id}.output`)
     const reportPath = ws.path('reports', id)
-    const acquired = this.#tryAcquireSlot(thread.provider)
+    const acquired = this.#tryAcquireSlot(accountKey(thread.provider, thread.account))
     const queued = !acquired
     const run = {
-      id, pid: process.pid, provider: thread.provider, model: thread.model, requestedModel: thread.model,
+      id, pid: process.pid, provider: thread.provider, account: thread.account, model: thread.model, requestedModel: thread.model,
       effort: thread.effort, reason: picked.reason, files: write ? files : [],
-      group: 'Chat', label: oneLine(`chat:${thread.title}`, 80), tier: routeReq.tier,
+      group: 'Chat', label: oneLine(`chat:${thread.title}`, 80), tier: routeReq.tier, kind: routeReq.kind,
       status: queued ? 'queued' : 'running', doing: queued ? 'queued (concurrency guard)' : 'starting',
       startedAt: Date.now(), chatId,
     }
     thread.activeRunId = id
     try {
       await ws.saveChat(chatId, thread)
-      await this.#writeBoardLocked(ws, run)
       await ws.save('runs', id, run)
+      await writeBoard(ws, run)
       this.#emit('chat', thread)
       this.#emit('run', run)
     } catch (error) {
-      if (acquired) { this.#releaseSlot(thread.provider); this.#pumpQueue() }
+      if (acquired) { this.#releaseSlot(accountKey(thread.provider, thread.account)); this.#pumpQueue() }
       await release()
       throw error
     }
 
     const finishChat = async () => {
-      const waitOk = await this.#waitForSlot(run, acquired)
+      const waitOk = await this.#waitForSlot(ws, run, acquired)
       if (!waitOk) {
         run.status = 'stopped'
         run.finishedAt = Date.now()
         thread.activeRunId = undefined
+        await unlink(ws.marker('stop', run.id)).catch(() => {})
         await release()
         await ws.saveChat(chatId, thread)
-        await this.#writeBoardLocked(ws, run)
         await ws.save('runs', run.id, run)
+        await writeBoard(ws, run)
         this.#emit('chat', thread)
         this.#emit('run', run)
         return { chat: thread, run }
       }
       const trail = []
+      const slot = { provider: accountKey(run.provider, run.account) }
       try {
         run.status = 'running'
         run.doing = 'thinking'
         await ws.save('runs', run.id, run)
         this.#emit('run', run)
 
-        const contextPrefix = !canResume && thread.messages.length > 1
-          ? `Previous conversation summary:\n${thread.messages.slice(-5, -1).map(m => `${m.role}: ${oneLine(m.text, 300)}`).join('\n')}\n\nNew user message:\n`
-          : ''
-        const prompt = await this.#buildExternalPrompt(ws, { task: `${contextPrefix}${message}`, write, files }, run, relative(ws.root, rawPath), true)
-        const command = argvFor({
-          provider: run.provider,
-          model: run.model,
-          effort: effortInName(run.model) ? undefined : (run.effort === 'default' ? undefined : run.effort),
-          write,
-          sessionId: canResume ? thread.sessionId : undefined,
-          persistSession: true,
-        }, prompt, rawPath)
-
-        const result = await this.#execute(provider.path, command.slice(1), ws, run, trail, activity => {
-          onEvent?.({ type: 'activity', chatId, runId: id, activity })
-          this.#emit('stream', { chatId, runId: id, doing: activity })
-        }, delta => {
-          onEvent?.({ type: 'delta', chatId, runId: id, text: delta })
-          this.#emit('stream', { chatId, runId: id, text: delta })
+        const { result, output: reply, refusal, sessionId } = await this.#runAttempts(ws, provider, run, {
+          ...routeReq, task: message, files,
+        }, rawPath, slot, trail, {
+          chat: true,
+          allowFallback: args.allowFallback === true || autoSelected,
+          sessionId: thread.sessionId,
+          context: chatContext(previousMessages),
+          onActivity: activity => {
+            onEvent?.({ type: 'activity', chatId, runId: id, activity })
+            this.#emit('stream', { chatId, runId: id, doing: activity })
+          },
+          onDelta: delta => {
+            onEvent?.({ type: 'delta', chatId, runId: id, text: delta })
+            this.#emit('stream', { chatId, runId: id, text: delta })
+          },
         })
 
-        const raw = ['codex', 'junie'].includes(run.provider) ? (await ws.output(rawPath).catch(() => undefined)) ?? '' : ''
-        const reply = (raw.slice(0, 524_288) || result.final || result.text).trim()
         run.status = result.stopped ? 'stopped' : result.error || !reply ? 'failed' : 'done'
+        run.refused = run.status === 'failed' && Boolean(refusal)
         run.detail = oneLine(result.error || (!reply ? 'No response' : ''), 240)
         run.tokens = Number.isSafeInteger(result.tokens) && result.tokens >= 0 ? result.tokens : undefined
-        run.sessionId = result.sessionId ?? thread.sessionId
+        run.sessionId = result.sessionId ?? sessionId
         run.report = relative(ws.root, reportPath)
         run.doing = run.status === 'done' ? 'done' : run.status
-        if (result.premium) await this.#countPremium(result.premium)
-        if (run.status === 'failed' && !result.stopped) await this.#recordBlock(run.provider, run.model, `${result.error}\n${result.stderr ?? ''}`)
+        const switched = run.switchedFrom ? `\n- Continued from: ${run.switchedFrom}` : ''
+        await atomicWrite(reportPath, `# ${thread.title}\n\n- Provider: ${run.provider}:${run.model}${switched}\n\n## Message\n${message}\n\n## Reply\n${reply || run.detail}\n\n## Activity\n${trail.map(t => `- ${t}`).join('\n') || '- (none)'}\n`)
 
-        await atomicWrite(reportPath, `# ${thread.title}\n\n- Provider: ${run.provider}:${run.model}\n\n## Message\n${message}\n\n## Reply\n${reply || run.detail}\n\n## Activity\n${trail.map(t => `- ${t}`).join('\n') || '- (none)'}\n`)
-
-        thread.sessionId = result.sessionId ?? thread.sessionId
+        thread.sessionId = run.sessionId
         thread.activeRunId = undefined
         thread.updatedAt = Date.now()
         thread.messages = [
@@ -980,20 +1108,26 @@ export class OrchestraRuntime {
       } catch (error) {
         run.status = 'failed'
         run.detail = oneLine(error.message, 240)
+        if (run.switchedFrom) thread.sessionId = undefined
         thread.activeRunId = undefined
         thread.messages = [...thread.messages, { id: runId(), role: 'error', text: run.detail, at: Date.now() }]
       } finally {
+        if (run.switchedFrom) thread.pinnedAccount = undefined
+        thread.provider = run.provider
+        thread.account = run.account
+        thread.model = run.requestedModel
+        thread.effort = run.effort
         run.finishedAt = Date.now()
         try {
           await Promise.all([rawPath, ws.marker('stop', run.id), ws.marker('activity', run.id)].map(p => unlink(p).catch(() => {})))
           await release()
           await ws.saveChat(chatId, thread)
-          await this.#writeBoardLocked(ws, run)
           await ws.save('runs', id, run)
+          await writeBoard(ws, run)
           this.#emit('chat', thread)
           this.#emit('run', run)
         } finally {
-          this.#releaseSlot(run.provider)
+          if (slot.provider) this.#releaseSlot(slot.provider)
           this.#pumpQueue()
         }
       }
@@ -1009,7 +1143,8 @@ export class OrchestraRuntime {
     if (!EXTERNAL.includes(providerId)) return { error: 'Unknown external provider.' }
     if (providerId === 'junie') return { error: 'Junie print mode has no read-only probe. Use doctor.' }
     const providers = await this.doctor(true)
-    const provider = providers.find(p => p.id === providerId)
+    const account = (await this.settings()).accounts[providerId]
+    const provider = this.#rowOf(providers, { provider: providerId, account })
     const model = provider?.models.find(m => m.id === modelId)
     if (!provider?.path || !model) return { error: `CLI ${providerId} did not advertise ${modelId}.` }
     // Real read-only workspace check so Antigravity always runs a genuine tool-enabled agent loop (ToS compliant).
@@ -1018,13 +1153,14 @@ export class OrchestraRuntime {
       : 'Reply with: OK'
     const cmd = argvFor({ provider: providerId, model: modelId, write: false, effort: model.efforts.includes('low') ? 'low' : undefined }, prompt)
     const ws = await workspace(this.#root)
-    const run = { id: runId(), provider: providerId, model: modelId, label: `probe-${modelId}`, files: [] }
+    const run = { id: runId(), provider: providerId, account: model.account, model: modelId, label: `probe-${modelId}`, files: [] }
     const res = await this.#execute(provider.path, cmd.slice(1), ws, run, [], undefined, undefined, 90_000)
+    if (res.editedAny) await releaseRun(ws, run.id)
     if (!res.error && (res.final || res.text)) {
-      await this.#changeBlocks(({ [`${providerId}:${modelId}`]: _, ...rest }) => rest)
+      await this.#changeBlocks(({ [`${provider.key}:${modelId}`]: _, ...rest }) => rest)
       return { ok: true, provider: providerId, model: modelId }
     }
-    const refused = await this.#recordBlock(providerId, modelId, `${res.error}\n${res.stderr ?? ''}`)
+    const refused = await this.#recordBlock(providerId, modelId, `${res.error}\n${res.stderr ?? ''}`, model.account)
     return { ok: false, provider: providerId, model: modelId, refused: Boolean(refused), detail: oneLine(res.error || res.stderr || 'no output', 140) }
   }
 
@@ -1049,18 +1185,18 @@ export class OrchestraRuntime {
     return { id, verdict }
   }
 
-  #execute(path, args, ws, run, trail, onActivity, onDelta, timeoutMs = 10 * 60_000) {
+  #execute(path, args, ws, run, trail, onActivity, onDelta, timeoutMs) {
     return new Promise(resolve => {
       const child = spawn(path, args, {
         cwd: ws.root,
         stdio: ['ignore', 'pipe', 'pipe'],
         detached: process.platform !== 'win32',
-        env: { ...process.env, ORCHESTRA_CHILD: '1', ORCHESTRA_RUN_ID: run.id },
+        env: { ...accountEnv(this.#config, run.provider, run.account), ORCHESTRA_CHILD: '1', ORCHESTRA_RUN_ID: run.id },
       })
       const signal = name => {
         try { process.platform === 'win32' ? child.kill(name) : process.kill(-child.pid, name) } catch {}
       }
-      const result = { text: '', final: '', error: '', stderr: '', stopped: false, tokens: undefined, premium: 0, sessionId: undefined, editedAny: false }
+      const result = { text: '', final: '', error: '', stderr: '', stopped: false, tokens: undefined, premium: 0, sessionId: undefined, editedAny: false, edited: new Set() }
       let updates = Promise.resolve()
       let lastAt = 0
       let killTimer
@@ -1142,7 +1278,7 @@ export class OrchestraRuntime {
         if (event.premium) result.premium += event.premium
         if (event.sessionId) result.sessionId = event.sessionId
         if (event.read?.length) {
-          const role = run.kind === 'review' ? 'audits' : run.kind === 'research' ? 'reads' : 'reads'
+          const role = run.kind === 'review' ? 'audits' : 'reads'
           for (const p of event.read) {
             updates = updates.then(() => this.#recordTouch(ws, p, run.id, role, undefined, { label: run.label, provider: run.provider })).catch(() => {})
           }
@@ -1151,8 +1287,10 @@ export class OrchestraRuntime {
           result.editedAny = true
           for (const p of event.edited) {
             updates = updates.then(async () => {
-              await claimSingle(ws, p, run.id, { label: run.label, pid: process.pid })
-              await this.#recordTouch(ws, p, run.id, 'edits', event.symbol, { label: run.label, provider: run.provider })
+              const file = await canonicalPath(ws, p)
+              result.edited.add(file)
+              await claimSingle(ws, file, run.id, { label: run.label, pid: process.pid })
+              await this.#recordTouch(ws, file, run.id, 'edits', event.symbol, { label: run.label, provider: run.provider })
             }).catch(() => {})
           }
         }
@@ -1182,9 +1320,8 @@ export class OrchestraRuntime {
   }
 
   shutdown = () => {
-    for (const entry of this.#queue) entry.cancelled = true
-    this.#queue.length = 0
     for (const cancel of [...this.#children.values()]) cancel()
+    this.#queue.length = 0
   }
 }
 

@@ -13,7 +13,7 @@ Detecta qué agentes de IA hay instalados en el equipo y se adapta a ellos. Cada
 
 ---
 
-Quiero que construyas o mejores **orchestra** (versión 0.17.0 o posterior): un orquestador multiagente. Reparte el trabajo entre subagentes de Claude y agentes de otras CLIs instaladas en mi equipo, hace que se coordinen sin pisarse y lo muestra todo en un panel. Debe funcionar con todas las IA de programación, no solo con Claude Code.
+Quiero que construyas o mejores **orchestra** (versión 0.18.0 o posterior): un orquestador multiagente. Reparte el trabajo entre subagentes de Claude y agentes de otras CLIs instaladas en mi equipo, hace que se coordinen sin pisarse y lo muestra todo en un panel. Debe funcionar con todas las IA de programación, no solo con Claude Code.
 
 Tiene tres superficies que comparten un mismo runtime:
 

@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
 import { argvFor, parseAgyModels, readStreamLine } from './providers.ts'
+import { REFUSAL_RE } from './text.ts'
 
 test('Qwen parses Claude-style stream-json while Gemini keeps its schema', () => {
   assert.deepEqual(readStreamLine('qwen', '{"type":"system","subtype":"init","session_id":"qwen-session","model":"qwen-model"}'), {
@@ -51,4 +52,12 @@ test('Codex resume preserves sandbox, reasoning effort and fast service tier', (
     assert.ok(args.some((arg, index) => arg === '-c' && args[index + 1] === 'model_reasoning_effort="high"'))
     assert.ok(args.some((arg, index) => arg === '-c' && args[index + 1] === 'service_tier="priority"'))
   }
+})
+test('an agy turn ended by a denied tool is an error, not an empty success', () => {
+  const line = result => JSON.stringify({ event: 'result', result: { status: 'SUCCESS', ...result } })
+  const denied_actions = [{ action: 'command', display_name: 'Bash' }]
+  const { error } = readStreamLine('agy', line({ response: '', denied_actions }))
+  assert.match(error, /Bash needs a person's approval/)
+  assert.doesNotMatch(error, REFUSAL_RE)
+  assert.equal(readStreamLine('agy', line({ response: 'Done', denied_actions })).error, undefined)
 })

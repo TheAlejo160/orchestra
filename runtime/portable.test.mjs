@@ -155,7 +155,8 @@ function client(t, fixture, host) {
   })
   return { call: (method, params) => method === 'batch' ? batch() : call(method, params), tool: async (name, args = {}) => {
     const result = await call('tools/call', { name, arguments: args })
-    return result.isError ? result.content[0].text : JSON.parse(result.content[0].text)
+    const { text } = result.content[0]
+    return result.isError || name === 'panel' ? text : JSON.parse(text)
   } }
 }
 
@@ -172,28 +173,30 @@ test('Codex and AGY use the same MCP panel, queue, cancellation, quota and board
   const blocked = await codex.tool('delegate', { tier: 'small', task: 'Stay in the host' })
   assert.match(blocked, /Keep the small task/)
   const first = await codex.tool('delegate', { tier: 'small', provider: 'codex', task: 'Check fixtures' })
-  let panel
+  const ws = await workspace(work.dir)
+  // The other host follows the run through the shared files.
+  const seenByAgy = async id => (await agy.tool('delegate', { action: 'list' })).find(run => run.id === id)
   for (let i = 0; i < 30; i++) {
-    panel = await agy.tool('panel')
-    if (panel.runs.find(run => run.id === first.id)?.status === 'done') break
+    if ((await seenByAgy(first.id))?.status === 'done') break
     await new Promise(resolve => setTimeout(resolve, 30))
   }
-  assert.equal(panel.runs[0].status, 'done', JSON.stringify(panel.runs[0]))
-  assert.equal(panel.runs[0].tokens, 19)
-  assert.match(panel.board, /ORCHESTRA|checked|\.md/)
+  const finished = await ws.load('runs', first.id)
+  assert.equal(finished.status, 'done', JSON.stringify(finished))
+  assert.equal(finished.tokens, 19)
+  assert.match(await ws.board(), new RegExp(first.id))
   assert.equal((await codex.tool('feedback', { id: first.id, verdict: 'accepted' })).verdict, 'accepted')
   const quota = await codex.tool('panel', { refreshUsage: true })
-  assert.equal(quota.providers.find(provider => provider.id === 'codex').quota.windows[0].percentUsed, 25)
+  assert.match(quota, /Codex.*75\s?%/)
+  assert.ok(Buffer.byteLength(quota) <= 2048)
   const second = await codex.tool('delegate', { provider: 'codex', task: 'slow fixture', write: true, files: ['report.txt'] })
   assert.match(await agy.tool('delegate', { provider: 'codex', task: 'overlap', write: true, files: ['report.txt'] }), /claimed by/)
   assert.equal((await agy.tool('stop', { id: second.id })).status, 'stopping')
   for (let i = 0; i < 25; i++) {
-    panel = await agy.tool('panel')
-    if (panel.runs.find(run => run.id === second.id)?.status === 'stopped') break
+    if ((await seenByAgy(second.id))?.status === 'stopped') break
     await new Promise(resolve => setTimeout(resolve, 65))
   }
-  assert.equal(panel.runs.find(run => run.id === second.id).status, 'stopped')
-  assert.equal((await workspace(work.dir)).path('reports', first.id).endsWith('.md'), true)
+  assert.equal((await seenByAgy(second.id)).status, 'stopped')
+  assert.equal(ws.path('reports', first.id).endsWith('.md'), true)
 })
 
 test('claims resolve paths in existing symlinked directories and reject writes outside the project', async t => {

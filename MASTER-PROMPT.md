@@ -13,7 +13,7 @@ It detects which AI agents are installed on the machine and adapts to them. Each
 
 ---
 
-I want you to build or upgrade **orchestra** (version 0.17.0 or later): a multi-agent orchestrator. It splits work between Claude subagents and the agents of other CLIs installed on my machine, makes them coordinate without stepping on each other, and shows it all in a pane. It must work with all coding AIs, not only Claude Code.
+I want you to build or upgrade **orchestra** (version 0.18.0 or later): a multi-agent orchestrator. It splits work between Claude subagents and the agents of other CLIs installed on my machine, makes them coordinate without stepping on each other, and shows it all in a pane. It must work with all coding AIs, not only Claude Code.
 
 It has three surfaces that share one runtime:
 

@@ -14,6 +14,51 @@ export async function atomicWrite(path, content) {
   finally { await unlink(temp).catch(() => {}) }
 }
 
+// shortcut: a holder frozen for over 10 s loses its lock and its write may overwrite a newer one; hold only for small
+// local writes, and record the holder's pid if longer work ever needs a lock.
+export async function withLock(path, fn) {
+  const lock = `${path}.lock`
+  const deadline = Date.now() + 3000
+  let held
+  while (true) {
+    try { await mkdir(lock, { mode: 0o700 }); held = await lstat(lock).catch(() => null); break }
+    catch (error) {
+      if (error.code !== 'EEXIST') throw error
+      const info = await lstat(lock).catch(() => null)
+      if (info && Date.now() - info.mtimeMs > 10_000) {
+        const reaper = `${lock}.reaper`
+        try {
+          await mkdir(reaper, { mode: 0o700 })
+          try {
+            const current = await lstat(lock).catch(() => null)
+            if (current && Date.now() - current.mtimeMs > 10_000) await rmdir(lock).catch(error => { if (error.code !== 'ENOENT') throw error })
+          } finally { await rmdir(reaper).catch(() => {}) }
+        } catch (error) {
+          if (error.code !== 'EEXIST') throw error
+          const reaperInfo = await lstat(reaper).catch(() => null)
+          if (reaperInfo && Date.now() - reaperInfo.mtimeMs > 10_000) await rmdir(reaper).catch(() => {})
+        }
+      }
+      if (Date.now() >= deadline) throw new Error(`Timed out acquiring lock: ${basename(lock)}`)
+      await new Promise(resolve => setTimeout(resolve, 10 + Math.random() * 20))
+    }
+  }
+  try { return await fn() } finally {
+    // After 10 s another process may have taken the lock over: only remove our own.
+    const current = await lstat(lock).catch(() => null)
+    if (held && current?.ino === held.ino && current.birthtimeMs === held.birthtimeMs) await rmdir(lock).catch(() => {})
+  }
+}
+
+export async function updateJson(path, fallback, mutate) {
+  return withLock(path, async () => {
+    const current = await readJsonSafe(path, fallback)
+    const next = await mutate(current)
+    if (next !== undefined) await atomicWrite(path, JSON.stringify(next))
+    return next === undefined ? current : next
+  })
+}
+
 async function localDirectory(path, create) {
   try {
     if (create) await mkdir(path, { mode: 0o700 }).catch(error => { if (error.code !== 'EEXIST') throw error })
@@ -62,7 +107,7 @@ export async function workspace(cwd, create = false) {
   const dir = join(root, '.orchestra')
   const exists = await localDirectory(dir, create)
   if (exists) {
-    for (const sub of ['runs', 'claims', 'notes', 'reports', 'chats', 'inbox']) {
+    for (const sub of ['runs', 'claims', 'notes', 'reports', 'chats']) {
       await localDirectory(join(dir, sub), create)
     }
     if (create) {
@@ -108,30 +153,22 @@ export async function workspace(cwd, create = false) {
       await ensureDir()
       await atomicWrite(metaPath(name), JSON.stringify(value))
     },
+    updateMeta: async (name, fallback, mutate) => { await ensureDir(); return updateJson(metaPath(name), fallback, mutate) },
+    notesSince: async (at, limit = 40) => {
+      const names = await readdir(join(dir, 'notes')).catch(() => [])
+      const notes = await Promise.all(names.filter(name => name.endsWith('.json')).map(async name => {
+        const note = await readJsonSafe(join(dir, 'notes', name), null)
+        return note ? { ...note, id: name.slice(0, -5) } : null
+      }))
+      return notes.filter(note => note && note.at > at).sort((a, b) => a.at - b.at).slice(-limit)
+    },
     chats: (limit = 40) => items('chats', limit),
     loadChat: id => readJsonSafe(path('chats', id), null),
     saveChat: async (id, chat) => {
       await ensureDir()
       await atomicWrite(path('chats', id), JSON.stringify(chat))
     },
-    pushInbox: async msg => {
-      await ensureDir()
-      const id = runId()
-      await atomicWrite(path('inbox', id), JSON.stringify({ ...msg, id, at: Date.now() }))
-      return id
-    },
-    drainInbox: async () => {
-      const boxDir = join(dir, 'inbox')
-      const names = await readdir(boxDir).catch(() => [])
-      const out = []
-      for (const name of names.filter(n => n.endsWith('.json')).sort()) {
-        const p = join(boxDir, name)
-        const item = await readJsonSafe(p, null)
-        await unlink(p).catch(() => {})
-        if (item) out.push(item)
-      }
-      return out
-    },
+
   }
 }
 
@@ -151,49 +188,46 @@ const claimFile = (ws, canonical) =>
   join(ws.dir, 'claims', createHash('sha256').update(FOLD_CASE ? canonical.toLowerCase() : canonical).digest('hex'))
 const claimedBy = (file, owner) => new Error(`${file} is claimed by ${owner?.label ?? owner?.id ?? 'another run'}`)
 
-/** Replaces a dead run's claim. A lock directory serializes takers, so two of them never both unlink and relink a live claim. */
-async function takeOver(claim, ticket, file) {
-  const lock = `${claim}.lock`
-  try { await mkdir(lock, { mode: 0o700 }) } catch (error) {
-    if (error.code !== 'EEXIST') throw error
-    // A lock left by a crashed taker lapses after 10 s; a live one means someone else is taking it now.
-    const age = Date.now() - (await lstat(lock).catch(() => ({ mtimeMs: Date.now() }))).mtimeMs
-    if (age < 10_000) throw claimedBy(file)
-    await rmdir(lock).catch(() => {})
-    await mkdir(lock, { mode: 0o700 }).catch(() => { throw claimedBy(file) })
-  }
-  try {
-    const owner = JSON.parse((await localRead(claim)) ?? 'null')
-    if (owner && alive(owner.pid)) throw claimedBy(file, owner)
-    await unlink(claim).catch(error => { if (error.code !== 'ENOENT') throw error })
-    try { await link(ticket, claim) } catch (error) {
-      if (error.code !== 'EEXIST') throw error
-      throw claimedBy(file, JSON.parse((await localRead(claim)) ?? 'null'))
+async function takeClaim(ws, canonical, id, meta) {
+  const claim = claimFile(ws, canonical)
+  return withLock(claim, async () => {
+    const owner = await readJsonSafe(claim, null)
+    if (owner && (!owner.pid || alive(owner.pid))) {
+      if (owner.id === id) return true
+      throw claimedBy(canonical, owner)
     }
-  } finally {
-    await rmdir(lock).catch(() => {})
+    const ticket = join(ws.dir, 'claims', `.${randomUUID()}.tmp`)
+    const value = { id, pid: meta.pid ?? process.pid, label: meta.label, file: canonical, conversationId: meta.conversationId }
+    await writeFile(ticket, JSON.stringify(value), { flag: 'wx', mode: 0o600 })
+    try { await rename(ticket, claim) } finally { await unlink(ticket).catch(() => {}) }
+    return true
+  })
+}
+
+/** One claim that cannot be released never keeps the others. */
+export async function releaseRun(ws, id) {
+  const dir = join(ws.dir, 'claims')
+  let failure
+  const names = await readdir(dir).catch(() => [])
+  for (const name of names.filter(name => /^[a-f\d]{64}$/.test(name))) {
+    const path = join(dir, name)
+    const mine = async () => (await readJsonSafe(path, null))?.id === id
+    if (!await mine()) continue
+    await withLock(path, async () => { if (await mine()) await unlink(path) })
+      .catch(error => { if (error.code !== 'ENOENT') failure ??= error })
   }
+  await unlink(join(dir, `.${id}`)).catch(error => { if (error.code !== 'ENOENT') failure ??= error })
+  if (failure) throw failure
 }
 
 export async function claimPaths(ws, files, id, meta = {}) {
-  const held = []
   const ticket = join(ws.dir, 'claims', `.${id}`)
-  await writeFile(ticket, JSON.stringify({ id, pid: meta.pid ?? process.pid, label: meta.label, conversationId: meta.conversationId }), { flag: 'wx', mode: 0o600 })
-  const release = async () => Promise.all([...held, ticket].map(path => unlink(path).catch(() => {})))
+  await writeFile(ticket, JSON.stringify({ id, pid: meta.pid ?? process.pid, label: meta.label }), { flag: 'wx', mode: 0o600 })
   try {
-    for (const file of [...new Set(files)]) {
-      const canonical = await canonicalPath(ws, file)
-      const claim = claimFile(ws, canonical)
-      if (held.includes(claim)) continue
-      try { await link(ticket, claim) } catch (error) {
-        if (error.code !== 'EEXIST') throw error
-        await takeOver(claim, ticket, file)
-      }
-      held.push(claim)
-    }
-    return release
+    for (const file of [...new Set(files)]) await takeClaim(ws, await canonicalPath(ws, file), id, meta)
+    return () => releaseRun(ws, id)
   } catch (error) {
-    await release()
+    await releaseRun(ws, id)
     throw error
   }
 }
@@ -213,22 +247,7 @@ export async function checkClaim(ws, file, myRunId, myConversationId) {
 
 /** Claims a single file dynamically (used for live external stream edits); never throws on contention. */
 export async function claimSingle(ws, file, id, meta = {}) {
-  try {
-    const canonical = await canonicalPath(ws, file)
-    const claim = claimFile(ws, canonical)
-    const existing = await readJsonSafe(claim, null)
-    if (existing && (!existing.pid || alive(existing.pid))) return existing.id === id
-    const ticket = join(ws.dir, 'claims', `.${id}`)
-    await writeFile(ticket, JSON.stringify({ id, pid: meta.pid ?? process.pid, label: meta.label, conversationId: meta.conversationId, file: canonical }), { flag: 'wx', mode: 0o600 })
-      .catch(error => { if (error.code !== 'EEXIST') throw error })
-    try { await link(ticket, claim) } catch (error) {
-      if (error.code !== 'EEXIST') throw error
-      await takeOver(claim, ticket, file)
-    }
-    return true
-  } catch {
-    return false
-  }
+  try { return await takeClaim(ws, await canonicalPath(ws, file), id, meta) } catch { return false }
 }
 
 export async function listClaims(ws) {
@@ -245,13 +264,8 @@ export async function listClaims(ws) {
 
 export async function releaseSessionClaims(ws, conversationId) {
   if (!conversationId) return
-  const dir = join(ws.dir, 'claims')
-  const names = await readdir(dir).catch(() => [])
-  for (const name of names) {
-    const path = join(dir, name)
-    const owner = await readJsonSafe(path, null)
-    if (owner?.conversationId === conversationId) await unlink(path).catch(() => {})
-  }
+  const claims = await listClaims(ws)
+  for (const owner of claims.filter(owner => owner.conversationId === conversationId)) await releaseRun(ws, owner.id)
 }
 
 export async function recover(ws, id) {
@@ -263,41 +277,30 @@ export async function recover(ws, id) {
   const recovery = join(dir, `.${id}.recover`)
   await writeFile(recovery, '', { flag: 'wx', mode: 0o600 })
   try {
-    for (const name of await readdir(dir)) {
-      if (!/^[a-f\d]{64}$/.test(name)) continue
-      const path = join(dir, name)
-      const claim = JSON.parse((await localRead(path)) ?? 'null')
-      if (claim?.id === id) await unlink(path).catch(error => { if (error.code !== 'ENOENT') throw error })
-    }
-    await unlink(ticket)
+    await releaseRun(ws, id)
   } finally {
     await unlink(recovery).catch(() => {})
   }
 }
 
-export async function writeBoard(ws) {
-  const current = await ws.board()
-  if (current && !current.startsWith('# Orchestra board\n\nPortable Orchestra')) return
-  const [runs, notes, groups] = await Promise.all([ws.items('runs', 100), ws.items('notes', 30), ws.readMeta('groups', {})])
-  const groupLines = Object.entries(groups).map(([name, goal]) => `- **${oneLine(name, 40)}**: ${oneLine(goal, 140)}`)
-  const body = runs.map(run => `- ${runStatus(run)} · ${oneLine(run.label)} · ${run.provider}:${run.model} · ${run.id}${run.doing ? ` — ${oneLine(run.doing, 80)}` : ''}${run.report ? ` · ${run.report}` : ''}`)
-  const claims = runs.filter(run => ['running', 'queued'].includes(runStatus(run))).flatMap(run => run.files.map(file => `- ${oneLine(file)} · ${oneLine(run.label)}`))
-  const messages = notes.map(note => `- ${oneLine(note.from)} → ${oneLine(note.to)}: ${oneLine(note.text, 500)}`)
-  const sections = [
-    '# Orchestra board',
-    '',
-    'Portable Orchestra',
-    '',
-    ...(groupLines.length ? ['## Groups', ...groupLines, ''] : []),
-    '## Agents',
-    body.join('\n'),
-    '',
-    '## Claimed files',
-    claims.join('\n'),
-    '',
-    '## Notes',
-    messages.join('\n'),
-    '',
-  ]
-  await atomicWrite(join(ws.dir, 'BOARD.md'), sections.join('\n'))
+export async function writeBoard(ws, overlayRun) {
+  const path = join(ws.dir, 'BOARD.md')
+  return withLock(path, async () => {
+    const current = await ws.board()
+    if (current && !current.startsWith('# Orchestra board')) return
+    const [runs, notes, groups, claims, snapshot] = await Promise.all([
+      ws.items('runs', 100), ws.notesSince(0, 30), ws.readMeta('groups', {}), listClaims(ws), ws.readMeta('snapshot', null),
+    ])
+    if (overlayRun) {
+      const index = runs.findIndex(run => run.id === overlayRun.id)
+      if (index < 0) runs.push(overlayRun); else runs[index] = overlayRun
+    }
+    const live = snapshot && Date.now() - snapshot.updatedAt < 600_000 && alive(snapshot.pid)
+    const agents = live && Array.isArray(snapshot.agents) ? snapshot.agents : []
+    const groupLines = Object.entries(groups).map(([name, goal]) => `- **${oneLine(name, 40)}**: ${oneLine(goal, 140)}`)
+    const body = [...runs.map(run => `- ${runStatus(run)} · ${oneLine(run.label)} · ${oneLine(run.provider)}:${oneLine(run.model)} · ${oneLine(run.id)}${run.doing ? ` — ${oneLine(run.doing, 80)}` : ''}${run.report ? ` · ${oneLine(run.report)}` : ''}`),
+      ...agents.map(agent => `- ${agent.isRunning ? 'running' : 'idle'} · ${oneLine(agent.label)} · ${oneLine(agent.provider)}:${oneLine(agent.model)} · ${oneLine(agent.id)}${agent.doing ? ` — ${oneLine(agent.doing, 80)}` : ''}${agent.report ? ` · ${oneLine(agent.report)}` : ''}`)]
+    const messages = notes.map(note => `- ${oneLine(note.from)} → ${oneLine(note.to)}: ${oneLine(note.text, 500)}`)
+    await atomicWrite(path, ['# Orchestra board', '', 'Portable Orchestra', '', ...(groupLines.length ? ['## Groups', ...groupLines, ''] : []), '## Agents', ...body, '', '## Claimed files', ...claims.map(claim => `- ${oneLine(claim.file)} · ${oneLine(claim.label ?? claim.id)}`), '', '## Notes', ...messages, ''].join('\n'))
+  })
 }

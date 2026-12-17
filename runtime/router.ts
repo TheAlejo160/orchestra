@@ -1,9 +1,12 @@
 import type { OrchestraModel, OrchestraProvider, OrchestraQuota } from '../types/index.d.ts'
 
-/** "gpt-6.1-sol" → line "sol", version [6, 1]; ids without that shape are their own line. */
+/** Extracts a model line and version, ignoring embedded reasoning-effort suffixes. */
 const lineOf = (id: string) => {
-  const m = /^(.*?)-(\d+(?:\.\d+)*)-([a-z]+)$/.exec(id)
-  return m ? { line: `${m[1]}-${m[3]}`, version: (m[2] ?? '').split('.').map(Number) } : { line: id, version: [] }
+  const base = id.replace(/-(minimal|low|medium|high|xhigh|max|ultra)$/, '')
+  const claude = /^(?:claude-)?(opus|sonnet|haiku|fable|mythos)-(\d+(?:-\d+)*)$/.exec(base)
+  if (claude) return { line: `claude-${claude[1]}`, version: (claude[2] ?? '').split('-').map(Number) }
+  const m = /^(.*?)-(\d+(?:\.\d+)*)-([a-z]+)$/.exec(base)
+  return m ? { line: `${m[1]}-${m[3]}`, version: (m[2] ?? '').split('.').map(Number) } : { line: base, version: [] }
 }
 const newer = (a: number[], b: number[]) => {
   for (let i = 0; i < Math.max(a.length, b.length); i++) if ((a[i] ?? 0) !== (b[i] ?? 0)) return (a[i] ?? 0) > (b[i] ?? 0)
@@ -64,10 +67,10 @@ type Route = {
 }
 
 const personal: Record<Tier, string[]> = {
-  small: ['gpt-6-luna', 'gemini-4-hydrogen-low', 'claude-haiku-5-5', 'haiku'],
-  medium: ['gpt-6.2-sol', 'gpt-6.1-terra', 'claude-sonnet-5-5', 'sonnet', 'gemini-4-neon-medium', 'gemini-4-argon-medium'],
-  complex: ['gpt-6.2-sol', 'claude-opus-5-5', 'opus', 'gemini-4-argon-high', 'gemini-4-carbon-medium', 'gemini-4-neon-high'],
-  critical: ['gpt-6.2-astra', 'claude-fable-5-2', 'claude-mythos-5-2', 'fable', 'gemini-4-carbon-high', 'gpt-6-astra', 'opus'],
+  small: ['gpt-luna', 'gemini-hydrogen', 'claude-haiku', 'haiku'],
+  medium: ['gpt-sol', 'gpt-terra', 'claude-sonnet', 'sonnet', 'gemini-neon', 'gemini-argon'],
+  complex: ['gpt-sol', 'claude-opus', 'opus', 'gemini-argon', 'gemini-carbon', 'gemini-neon'],
+  critical: ['gpt-astra', 'claude-fable', 'claude-mythos', 'fable', 'gemini-carbon', 'opus'],
 }
 
 const capability = (id: string): Tier => {
@@ -117,10 +120,15 @@ export function chooseRoute(models: OrchestraModel[], request: RouteRequest, opt
   const { profile = {}, history = {}, usage = {}, now = Date.now() } = options
   const tier = request.tier ?? 'medium'
   const wanted = TIERS.indexOf(tier)
-  const preferences = profile.prefer?.[tier] ?? (profile.name === 'personal' ? personal[tier] : [])
+  const userPreferences = profile.prefer?.[tier]
+  const builtInPreferences = userPreferences === undefined && profile.name === 'personal' ? personal[tier] : []
   const known = models.filter(model => (!request.provider || request.provider === model.provider) &&
     (!request.model || request.model === model.id) &&
     (!request.eligibleProviders || request.eligibleProviders.includes(model.provider)))
+  // Newest per provider, among the models that can be used now: a blocked newer one must not hide its open sibling.
+  const open = known.filter(model => !model.blocked && !model.stale && !options.blocked?.includes(`${model.provider}:${model.id}`))
+  const newestBuiltIns = new Set([...new Set(open.map(model => model.provider))]
+    .flatMap(provider => newestPerLine(open.filter(model => model.provider === provider))))
   const preferredCodex = new Set<string>()
   const excluded: string[] = known.length > 0 ? [] : [request.model
     ? `Model ${request.model} was not advertised by an eligible CLI`
@@ -129,7 +137,9 @@ export function chooseRoute(models: OrchestraModel[], request: RouteRequest, opt
   for (const model of known) {
     const key = `${model.provider}:${model.id}`
     const stat = history[`${key}:${tier}`]
-    const preferred = preferences.findIndex(id => id === key || id === model.id || model.id.replace(/-(low|medium|high|xhigh|max)$/, '') === id)
+    const preferred = userPreferences === undefined
+      ? newestBuiltIns.has(model) ? builtInPreferences.indexOf(lineOf(model.id).line) : -1
+      : userPreferences.findIndex(id => id === key || id === model.id || model.id.replace(/-(low|medium|high|xhigh|max)$/, '') === id)
     const billing = billingFor(model, profile)
     const price = profile.pricing?.[key]
     const quotaUsed = quotaFor(model, usage[model.provider], now)
@@ -152,7 +162,6 @@ export function chooseRoute(models: OrchestraModel[], request: RouteRequest, opt
       if (excluded.length < 30) excluded.push(`${key}: ${restriction}`)
       continue
     }
-    if (!request.model && profile.name === 'personal' && model.provider === 'agy' && model.id.startsWith('gemini-3.8-flash')) continue
     if (!request.model && ((wanted >= 2 && level < wanted && preferred < 0) || (wanted === 1 && level === 0 && /haiku|luna|junie-lite/.test(model.id)))) {
       if (excluded.length < 30) excluded.push(`${key}: outside the ${tier} tier`)
       continue
@@ -175,7 +184,11 @@ export function chooseRoute(models: OrchestraModel[], request: RouteRequest, opt
         quotaUsed === undefined ? 'quota unknown' : `${Math.round(quotaUsed)}% used`, samples ? `${samples} recorded outcomes` : ''].filter(Boolean).join(' · '),
     })
   }
-  routes.sort((a, b) => b.score - a.score || a.model.id.localeCompare(b.model.id))
+  routes.sort((a, b) => {
+    const [x, y] = [lineOf(a.model.id), lineOf(b.model.id)]
+    const version = newer(x.version, y.version) ? -1 : newer(y.version, x.version) ? 1 : 0
+    return b.score - a.score || x.line.localeCompare(y.line) || version || a.model.id.localeCompare(b.model.id)
+  })
   const stay = tier === 'small' && !request.provider && !request.model
   const latestCodex = new Set(newestPerLine(routes.filter(route => route.model.provider === 'codex')
     .map(route => route.model)).map(model => model.id))

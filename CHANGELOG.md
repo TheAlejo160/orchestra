@@ -1,5 +1,34 @@
 # Changelog
 
+## 0.18.0
+
+### Added
+
+- Several accounts per provider (Codex, Claude, Copilot, Kimi, Antigravity). Each one has its own sign-in, models, quota and limits. `node orchestra.mjs account add|use|remove|list`, an account picker in the web panel, and `account` in `delegate`, `chat` and `route`. Orchestra does not change accounts by itself when one runs out.
+- `handoff`: continue in one agent what you started in another (Codex, Antigravity, Claude Code), with a checkpoint or the last session's requests, answers, changed files and git state. At most 6 KB, secrets removed, no model call.
+- A delegated task that runs out of quota can continue on another provider with what the first one had done.
+- `timeoutMinutes` (1 to 240, default 30) for portable runs.
+
+### Changed
+
+- New panel in the web, the terminal and the MCP reply: the same order and words in the three, in English and Spanish. `panel --watch` redraws without flicker.
+- MCP replies cost less: `panel` is short Markdown of at most 2 KB instead of 28 KB of JSON, and `doctor` lists ids only.
+- The skill went from 8 KB to 4.5 KB.
+- `install-orchestra.sh` without a project registers Orchestra for every folder in Antigravity, Copilot, OpenCode, Junie and Kimi too, as it did in Codex.
+- The `personal` profile follows the newest listed model of each line instead of fixed ids.
+
+### Fixed
+
+- The Claude Code mod and the MCP server now share file claims and notes on disk. Claude Code refuses an edit to a file another host holds, and the other way round. External CLIs still edit outside the guard; their files are claimed for them.
+- Several MCP servers in one folder no longer lose each other's notes, groups, settings or claims.
+- Relative paths given to `delegate` are guarded too.
+- A malformed request no longer ends the web and MCP process.
+- Files claimed while a run was editing are released when it ends.
+- A chat keeps its account, and a second message works on models without effort levels.
+- The replacement for a refused model respects the profile and the billing rules.
+- Outcomes and feedback after a fallback count for the model that did the work.
+- An Antigravity run stopped by a denied tool is reported as failed, with the reason.
+
 ## 0.17.0
 
 ### Fixed

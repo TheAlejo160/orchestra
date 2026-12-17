@@ -5,7 +5,10 @@ import {
   CODEX_LIMITS, parseCodexLimits, parseCopilotQuota, PTY_USAGE, parseCodexStatus, parseAgyUsage, parseKimiUsage, type StreamFact,
 } from '../runtime/providers'
 import { chooseRoute, effortInName, newestPerLine, KINDS, TIERS, type RouteRequest } from '../runtime/router'
-import { REFUSAL_RE, ACCOUNT_WIDE_RE, kindOfRefusal, refusalKeys, resetIn, type BlockKind } from '../runtime/text'
+import {
+  REFUSAL_RE, ACCOUNT_WIDE_RE, kindOfRefusal, refusalKeys, resetIn, type BlockKind,
+  oneLine, fileName, shortModel as short, kTokens, slug, clockAt, until, resetLabel, symbolOf, RELAY_RULES, MUST_KEEP_RE,
+} from '../runtime/text'
 import type { EngineInterface, Register, RenderChildren } from 'claude-code'
 
 import type {
@@ -265,17 +268,6 @@ const effortOf = (type: string) => ROLES.find(r => `orchestra:${r.name}` === typ
 const windowOf = (model: string, chat?: { model: string; window: number } | null) =>
   /\[1m\]/.test(model) ? 1_000_000 : chat && chat.model.replace(/\[1m\]$/, '') === model.replace(/\[1m\]$/, '') ? chat.window : 200_000
 
-const fileName = (path: string) => path.split('/').slice(-2).join('/')
-
-const short = (model: string) => model.replace(/^claude-/, '')
-
-const kTokens = (n: number) => `${Math.round(n / 1000)}k`
-
-const oneLine = (text: string, max: number) => {
-  const flat = text.replace(/\s+/g, ' ').trim()
-  return flat.length > max ? `${flat.slice(0, max - 1)}…` : flat
-}
-
 const bar = (used: number, total: number) => {
   const filled = Math.min(10, Math.round((used / Math.max(1, total)) * 10))
   return '█'.repeat(filled) + '░'.repeat(10 - filled)
@@ -290,29 +282,7 @@ const LIMIT_NAMES: Record<string, string> = {
   month: 'Month',
 }
 
-/** Local "HH:MM", with the weekday when it is not today. */
-const clockAt = (ms: number, now: number) => {
-  const at = new Date(ms)
-  const hm = `${String(at.getHours()).padStart(2, '0')}:${String(at.getMinutes()).padStart(2, '0')}`
-  return at.toDateString() === new Date(now).toDateString() ? hm : `${['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'][at.getDay()]} ${hm}`
-}
-
 const TAKES_EFFORT: OrchestraExternal[] = ['codex', 'agy', 'junie']
-
-const until = (ms: number) => {
-  const m = Math.max(0, Math.round(ms / 60_000))
-  const d = Math.floor(m / 1440)
-  const h = Math.floor((m % 1440) / 60)
-  return d > 0 ? `${d}d ${h}h` : h > 0 ? `${h}h ${m % 60}m` : `${m % 60}m`
-}
-
-// Reset shown as local clock time (weekday too when it is not today) plus the countdown.
-const resetLabel = (resetsAt: string | undefined, now: number) => {
-  if (resetsAt === undefined) return ''
-  const at = new Date(resetsAt).getTime()
-  if (Number.isNaN(at)) return ''
-  return ` · resets ${clockAt(at, now)} (in ${until(at - now)})`
-}
 
 const describe = (tool: string, input: Record<string, unknown>) => {
   const target = input.file_path ?? input.notebook_path ?? input.pattern ?? input.command ?? input.description
@@ -341,11 +311,6 @@ const setDoing = ($: EngineInterface, id: string, doing: string) =>
 
 // --- Haiku relay --------------------------------------------------------------
 
-const RELAY_RULES = `You relay messages between coding agents from different vendors (Claude, Codex, Gemini, OpenCode, Copilot, Kimi). Rewrite the input as the shortest message that keeps every fact its reader needs: who must do what, decisions, and every file path, identifier, number, command and error text exactly as written. No greeting, no commentary, no headings. Answer with the message only.`
-
-// Paths and code identifiers a condensed message must still carry, or the original goes through.
-const MUST_KEEP = /(?:[\w.-]+\/)+[\w.-]+|`[^`]+`|\b\d+(?:[.,]\d+)?%?|\b[\w-]+\.(?:tsx?|jsx?|mjs|css|html|md|json|py|swift|go|rs|java|kt|ya?ml|toml|sh)\b/g
-
 /** Condenses a long note or report with Haiku so every agent reads (and pays for) less; anything it would drop or any failure keeps the original. */
 const relay = async ($: EngineInterface, text: string, kind: 'note' | 'report') => {
   const plain = { text, relayed: false }
@@ -362,7 +327,7 @@ const relay = async ($: EngineInterface, text: string, kind: 'note' | 'report') 
     .catch(() => undefined)
   const out = answer?.isAnswered ? answer.text.trim() : ''
   if (out === '' || out.length >= text.length) return plain
-  const lost = [...new Set(text.slice(0, 12_000).match(MUST_KEEP) ?? [])].filter(token => !out.includes(token.replace(/`/g, '')))
+  const lost = [...new Set(text.slice(0, 12_000).match(MUST_KEEP_RE) ?? [])].filter(token => !out.includes(token.replace(/`/g, '')))
   if (lost.length > 0) return plain
   await update($, relayState, r => ({ ...r, count: r.count + 1, saved: r.saved + text.length - out.length }))
   return { text: out, relayed: true }
@@ -401,10 +366,10 @@ const postNote = async ($: EngineInterface, note: OrchestraNote) => {
   const relayed = note.relayed ? { text: note.text, relayed: true } : await relay($, note.text, 'note')
   const clean = { ...note, text: relayed.text.slice(0, 500), ...(relayed.relayed ? { relayed: true } : {}) }
   const delivered = await deliver($, clean)
-  const kept = delivered > 0 ? { ...clean, delivered } : clean
+  const shared = await bridge<{ id?: string; at?: number }>($, 'note', clean)
+  const kept = { ...clean, ...(delivered > 0 ? { delivered } : {}), at: shared?.at ?? (await $.clock.now()), ...(shared?.id ? { id: shared.id } : {}) }
   await update($, notes, list => [...list, kept].slice(-50))
   await logEvent($, { kind: 'note', ...clean })
-  await writeBoardFile($).catch(() => {})
 }
 
 /** One line on where an agent stands, written by Haiku from what the mod saw it do; the agent itself spends nothing. */
@@ -429,16 +394,6 @@ Context: ${kTokens(a.tokens)}/${kTokens(a.window)}`
   await postNote($, { from: a.label, to: 'you', text: `status: ${text}`, relayed: answer?.isAnswered === true })
 }
 
-// The function, method or class a snippet of code defines or sits in, for "edits fetchMenu()".
-const SYMBOL =
-  /(?:function\*?\s+|def\s+|class\s+|interface\s+|type\s+|func\s+|fn\s+|(?:export\s+)?(?:const|let|var)\s+)([A-Za-z_$][\w$]*)|^\s*(?:(?:public|private|protected|static|async|override)\s+)*([A-Za-z_$][\w$]*)\s*\([^)]*\)\s*[:{]/m
-const symbolOf = (code: unknown) => {
-  if (typeof code !== 'string') return undefined
-  const m = SYMBOL.exec(code)
-  const name = m?.[1] ?? m?.[2]
-  return name && !/^(if|for|while|switch|catch|return)$/.test(name) ? name : undefined
-}
-
 /** A read-only agent's role on a file: a reviewer audits, a planner plans, the rest read. */
 const readRole = (a: OrchestraAgent | undefined): OrchestraTouch['role'] =>
   a === undefined ? 'reads' : /reviewer|review/i.test(`${a.type} ${a.label} ${a.group}`) ? 'audits' : /^(Plan|Explore)$|Planning|Research/.test(`${a.type}`) || a.group === 'Planning' ? 'plans' : 'reads'
@@ -457,8 +412,154 @@ const touch = ($: EngineInterface, path: string, agentId: string, role: Orchestr
 
 const READ_TOOLS: Record<string, string> = { Read: 'file_path', Grep: 'path', NotebookRead: 'notebook_path' }
 
-const releaseClaims = ($: EngineInterface, id: string) =>
-  update($, claims, all => Object.fromEntries(Object.entries(all).filter(([, c]) => c.agentId !== id)))
+// --- State shared with the other hosts (Codex, Antigravity, any MCP host) in .orchestra/ ---------------
+
+const DIR = '.orchestra'
+
+/** One spelling per file: absolute, without "." or "..". */
+const absolutePath = async ($: EngineInterface, path: string) => {
+  const cwd = path.startsWith('/') ? '' : await $.session.cwd().catch(() => '')
+  if (cwd === '' && !path.startsWith('/')) return path
+  const parts: string[] = []
+  for (const part of `${cwd}/${path}`.split('/')) {
+    if (part === '..') parts.pop()
+    else if (part !== '' && part !== '.') parts.push(part)
+  }
+  return `/${parts.join('/')}`
+}
+
+type ForeignClaim = { path: string; label: string }
+
+// The folder is fixed at the first call: claims taken in it are released in it.
+let bridgeHost: Promise<{ cwd: string; pid?: number }> | undefined
+let guardRetryAt = 0
+let foreign: { at: number; claims: ForeignClaim[] } = { at: -Infinity, claims: [] }
+let syncedAt: number | undefined
+const onDisk = new Set<string>()
+let isReleasePending = false
+
+const sharedHost = ($: EngineInterface) =>
+  (bridgeHost ??= (async () => {
+    // Claims live as long as the process that holds them. Without its pid here, the bridge looks for it itself.
+    const pid = Number((await $.process.hookEnv().catch((): Record<string, string> => ({}))).CLAUDE_PID)
+    return { cwd: await $.session.cwd(), ...(pid > 1 ? { pid } : {}) }
+  })().catch(err => {
+    bridgeHost = undefined
+    throw err
+  }))
+
+/** Runs one command of runtime/bridge.mjs; undefined when it cannot run, and the mod goes on with what it has in memory. */
+const bridge = async <T,>($: EngineInterface, command: string, input: object): Promise<T | undefined> => {
+  const now = await $.clock.now().catch(() => 0)
+  const isGuard = command === 'claim' || command === 'claims'
+  if (isGuard && now < guardRetryAt) return undefined
+  try {
+    const run = await $.process.run(['/bin/sh', `${$.plugin.root}/runtime/run-node.sh`, `${$.plugin.root}/runtime/bridge.mjs`, command], {
+      stdin: JSON.stringify({ ...(await sharedHost($)), ...input }),
+      timeoutMs: 5_000,
+    })
+    const answer: unknown = run.exitCode === 0 ? JSON.parse(run.stdout) : undefined
+    if (typeof answer === 'object' && answer !== null) return answer as T
+  } catch {}
+  // A broken bridge must not slow every edit down.
+  if (isGuard) guardRetryAt = now + 30_000
+  return undefined
+}
+
+/** Puts an agent's files on disk, or says who in another host holds one. */
+const claimShared = async ($: EngineInterface, id: string, label: string, files: string[]) => {
+  const running = Object.values(await read($, agents)).filter(a => a.isRunning).map(a => a.id)
+  const answer = await bridge<{ conflict?: ForeignClaim }>($, 'claim', { files, id, label, running })
+  if (answer !== undefined && answer.conflict === undefined) onDisk.add(id)
+  return answer?.conflict
+}
+
+/** Who in another host holds the file, from a reading at most 2 s old. */
+const foreignOwner = async ($: EngineInterface, path: string) => {
+  const now = await $.clock.now()
+  if (now - foreign.at >= 2_000) {
+    // No claim files, no process: the usual case for a person working in one host.
+    const isShared = await sharedHost($)
+      .then(host => $.fs.list(`${host.cwd}/${DIR}/claims`))
+      .then(files => files.some(f => /^[a-f\d]{64}$/.test(f.name)))
+      .catch(() => false)
+    const answer = isShared ? await bridge<{ claims: ForeignClaim[] }>($, 'claims', {}) : undefined
+    foreign = { at: now, claims: answer?.claims ?? [] }
+  }
+  return foreign.claims.find(c => c.path === path)
+}
+
+/** Publishes this session's agents and groups, and brings the other hosts' claims and notes. It also writes BOARD.md. */
+const syncShared = async ($: EngineInterface) => {
+  const all = Object.values(await read($, agents))
+  const now = await $.clock.now()
+  const answer = await bridge<{ claims: ForeignClaim[]; notes: OrchestraNote[] }>($, 'sync', {
+    create: all.some(a => a.provider !== 'claude'),
+    since: syncedAt === undefined ? now - 86_400_000 : syncedAt - 5_000,
+    groups: await read($, groups),
+    snapshot: {
+      main: { model: (await read($, main))?.model ?? '' },
+      limits: await read($, limits),
+      agents: [...all.filter(a => !a.isRunning).slice(-30), ...all.filter(a => a.isRunning)].map(
+        ({ id, label, group, provider, model, account, isRunning, doing, report }) => ({ id, label, group, provider, model, account, isRunning, doing, report }),
+      ),
+    },
+  })
+  if (answer === undefined) {
+    foreign = { at: -Infinity, claims: [] }
+    return
+  }
+  syncedAt = now
+  isReleasePending = false
+  foreign = { at: now, claims: answer.claims ?? [] }
+  if (!answer.notes?.length) return
+  await update($, notes, list => {
+    const known = new Set(list.map(n => n.id))
+    const fresh = answer.notes.filter(n => !known.has(n.id))
+    return fresh.length === 0 ? list : [...list, ...fresh].sort((a, b) => (a.at ?? 0) - (b.at ?? 0)).slice(-50)
+  })
+}
+
+const releaseClaims = async ($: EngineInterface, id: string) => {
+  const hadFiles = Object.values(await read($, claims)).some(c => c.agentId === id)
+  await update($, claims, all => Object.fromEntries(Object.entries(all).filter(([, c]) => c.agentId !== id)))
+  // The next sync releases what did not reach the disk.
+  if ((onDisk.delete(id) || hadFiles) && await bridge($, 'release', { id }) === undefined) isReleasePending = true
+}
+
+// --- Accounts: several sign-ins of one CLI ------------------------------------------------------------
+
+/** The account a CLI runs with: its key for blocks, the variable that selects it, and the other names. */
+type SignIn = { account: string; key: string; env: Record<string, string>; others: string[] }
+type SignIns = Partial<Record<OrchestraProvider, SignIn>>
+
+// The active account per provider; empty when the person configured none.
+let signIns: SignIns = {}
+const keyOf = (provider: OrchestraProvider, signIn = signIns[provider]) => signIn?.key ?? provider
+
+/** Reads the accounts again: the active one of every provider, or the one named for a task. */
+const signInFor = async ($: EngineInterface, provider: OrchestraProvider, name?: string): Promise<{ error?: string; signIn?: SignIn }> => {
+  const answer = await bridge<{ accounts?: Partial<Record<OrchestraProvider, SignIn & { error?: string }>>; error?: string }>($, 'accounts', name ? { accounts: { [provider]: name } } : {})
+  if (answer?.error) return { error: `Error: the Orchestra accounts cannot be read (${answer.error}).` }
+  if (answer?.accounts === undefined) {
+    // "default" is the CLI's own sign-in and needs no reading; the last active account must not take its place.
+    if (name === 'default') return { signIn: { account: name, key: provider, env: {}, others: [] } }
+    return name ? { error: 'Error: the Orchestra accounts cannot be read; they need Node 22.18+.' } : { signIn: signIns[provider] }
+  }
+  if (!name) signIns = Object.fromEntries(Object.entries(answer.accounts).filter(([, row]) => !row?.error))
+  const row = answer.accounts[provider]
+  return row?.error ? { error: `Error: ${row.error}.` } : { signIn: row }
+}
+
+// Set after the login shell ran: agy's variable is HOME, and moving it earlier would skip the person's profile and PATH.
+const withAccount = (argv: string[], signIn?: SignIn) => {
+  const vars = Object.entries(signIn?.env ?? {}).map(([name, value]) => `${name}=${value}`)
+  return vars.length > 0 ? ['env', ...vars, ...argv] : argv
+}
+
+/** Orchestra never changes account by itself; it only says which others there are. */
+const otherAccounts = (provider: OrchestraProvider, signIn?: SignIn) =>
+  signIn?.others.length ? ` Other ${provider} accounts: ${signIn.others.join(', ')} (pass "account" to use one).` : ''
 
 // --- External CLI agents ---------------------------------------------------
 
@@ -520,10 +621,11 @@ const countPremium = async ($: EngineInterface, n: number) => {
 type Block = { reason: string; until: number; kind?: BlockKind; at?: number }
 type Blocks = Record<string, Block>
 
-const applyBlocks = (models: OrchestraModel[], blocks: Blocks, now: number): OrchestraModel[] =>
+const applyBlocks = (models: OrchestraModel[], blocks: Blocks, now: number, use: SignIns = {}): OrchestraModel[] =>
   models.map(({ blocked: _, blockedUntil: _u, ...m }) => {
     // A lapsed model block must not hide a live block on its whole CLI.
-    const b = [blocks[`${m.provider}:${m.id}`], blocks[m.provider]].find(x => x !== undefined && now < x.until)
+    const key = keyOf(m.provider, use[m.provider])
+    const b = [blocks[`${key}:${m.id}`], blocks[key]].find(x => x !== undefined && now < x.until)
     return b ? { ...m, blocked: b.reason, blockedUntil: b.until } : m
   })
 
@@ -545,10 +647,10 @@ const changeBlocks = ($: EngineInterface, change: (blocks: Blocks) => Blocks) =>
 }
 
 /** The catalog with its blocks checked again now, so a lapsed one frees its model within the session. */
-const liveCatalog = async ($: EngineInterface) => applyBlocks(await read($, catalog), await readBlocks($), await $.clock.now())
+const liveCatalog = async ($: EngineInterface, use?: SignIns) => applyBlocks(await read($, catalog), await readBlocks($), await $.clock.now(), use)
 
 /** Marks the model, or the whole CLI when the refusal is account-wide, so routing stops offering it until the reset it names. */
-const blockRefused = async ($: EngineInterface, provider: OrchestraExternal, model: string, text: string) => {
+const blockRefused = async ($: EngineInterface, provider: OrchestraExternal, model: string, text: string, signIn?: SignIn) => {
   const line = text.split(/\n|; /).find(l => REFUSAL_RE.test(l) || (provider === 'codex' && codexModelRefused(l)))
   if (line === undefined) return undefined
   const wide = ACCOUNT_WIDE_RE.test(line) && !(provider === 'codex' && codexModelRefused(line)) && !(provider === 'junie' && /lite-only/i.test(line))
@@ -559,6 +661,7 @@ const blockRefused = async ($: EngineInterface, provider: OrchestraExternal, mod
   const until = resetIn(line, now) ?? now + (kind === 'limit' ? 2 : 72) * 3_600_000
   const reason = oneLine(line.replace(/^(error:\s*)+/i, ''), 90)
   const keys = refusalKeys(provider, model, line, wide, (await read($, catalog)).filter(m => m.provider === provider).map(m => m.id))
+    .map(key => keyOf(provider, signIn) + key.slice(provider.length))
   await changeBlocks($, blocks => ({ ...blocks, ...Object.fromEntries(keys.map(key => [key, { reason, until, kind, at: now }])) }))
   return wide ? ('provider' as const) : ('model' as const)
 }
@@ -574,8 +677,6 @@ const ptyUsage = async ($: EngineInterface, cli: string[], command: string, read
   )
   return r.exitCode === 0 ? { text: r.stdout } : { blocked: r.exitCode === 3 ? oneLine(r.stdout, 80) : `exit ${r.exitCode}` }
 }
-
-const slug = (s: string) => s.toLowerCase().replace(/[\s.]+/g, '-')
 
 let quotaRun: Promise<void> | undefined
 
@@ -683,6 +784,14 @@ const usageLines = (claude: OrchestraLimit[], q: Partial<Record<OrchestraExterna
   ].filter(Boolean)
 }
 
+/** The readings come from each CLI's default account, so they say nothing about another one in use. */
+const defaultUsage = (all: Partial<Record<OrchestraExternal, OrchestraQuota>>, use: SignIns = {}) =>
+  Object.fromEntries(Object.entries(all).filter(([p]) => keyOf(p as OrchestraExternal, use[p as OrchestraExternal]) === p)) as typeof all
+
+/** One line per CLI with several accounts, for the routing prompt; none configured, nothing added. */
+const accountLines = () =>
+  Object.entries(signIns).filter(([, s]) => s.others.length > 0).map(([p, s]) => `- ${p} accounts: ${s.account} (active), ${s.others.join(', ')}; delegate's "account" picks one, and only the person decides to change it after a limit`)
+
 /** Another open model of the same CLI and tier for a refused one; none when the tier has no other (a clear failure beats a weaker model). */
 const fallbackFor = (all: OrchestraModel[], provider: OrchestraExternal, refused: string) => {
   const open = all.filter(m => m.provider === provider && m.blocked === undefined && m.id !== refused && !neverPick(m))
@@ -748,48 +857,25 @@ type DelegateInput = {
   review?: OrchestraProvider
   id?: string
   agentId?: string
+  /** A sign-in of that CLI by name; the project's active one when left out. */
+  account?: string
+  /** What `account` came to, read when the task starts. */
+  signIn?: SignIn
   /** Set on the one retry after a refused model. */
   retried?: boolean
   /** The model the account refused before this retry. */
   retriedFrom?: string
 }
 
-const DIR = '.orchestra'
 const BOARD_FILE = `${DIR}/BOARD.md`
 
-// Reports and the board file live in the project; their own .gitignore keeps them out of commits.
+// Reports live in the project; the folder's own .gitignore keeps them out of commits.
 const writeShared = async ($: EngineInterface, path: string, text: string) => {
   if (!(await $.fs.exists(`${DIR}/.gitignore`))) await $.fs.write(`${DIR}/.gitignore`, '*\n')
   await $.fs.write(path, text)
 }
 
 const stamp = (ms: number) => new Date(ms).toISOString().replace(/[-:]/g, '').replace('T', '-').slice(0, 13)
-
-/** The board as a file the external CLIs can read again while they work. */
-const writeBoardFile = async ($: EngineInterface) => {
-  const all = Object.values(await read($, agents))
-  if (!all.some(a => a.provider !== 'claude')) return
-  const declared = await read($, groups)
-  const line = (n: OrchestraNote) => `- **${n.from}**${n.to ? ` → **${n.to}**` : ''}: ${n.text.replace(/\n+/g, ' ')}`
-  const names = [...new Set(all.map(a => a.group))]
-  const text = `# Orchestra board
-
-Written by the orchestra mod; read it again before editing a shared file and before you finish. To message someone, put "TO <name or group>: <message>" lines in your report.
-
-## Groups
-${names.map(name => `- **${name}**: ${goalOf(name, declared, all.filter(a => a.group === name)) ?? ''}`).join('\n') || '- none'}
-
-## Agents
-${all.map(a => `- ${a.isRunning ? 'running' : 'finished'} · **${a.label}** (${a.group}, ${PROVIDER_NAMES[a.provider]} ${short(a.model)}, effort ${a.effort}): ${oneLine(a.task, 120)} — now: ${a.doing}${a.report ? ` — report: ${a.report}` : ''}`).join('\n')}
-
-## Claimed files (do not edit unless you hold them)
-${Object.entries(await read($, claims)).map(([path, c]) => `- ${path}: ${c.label}`).join('\n') || '- none'}
-
-## Notes
-${(await read($, notes)).slice(-30).map(line).join('\n') || '- none'}
-`
-  await writeShared($, BOARD_FILE, text)
-}
 
 // shortcut: a stop is noticed on the child's next output; a silent child runs until it writes or exits.
 const stopRequested = new Set<string>()
@@ -799,9 +885,11 @@ const externalSequence: Partial<Record<OrchestraExternal, number>> = {}
 const messagesIn = (report: string) =>
   [...report.matchAll(/^\s*TO\s+([^:\n]+):\s*(.+)$/gim)].map(m => ({ to: (m[1] ?? '').trim(), text: (m[2] ?? '').trim() }))
 
+const usedAccounts = (input: DelegateInput): SignIns => (input.provider && input.signIn ? { [input.provider]: input.signIn } : {})
+
 const externalPrompt = async ($: EngineInterface, input: DelegateInput, label: string, from: string, group: string, reportPath: string) => {
   const live = Object.values(await read($, agents)).filter(a => a.isRunning && a.label !== label)
-  const held = Object.entries(await read($, claims))
+  const held = [...Object.entries(await read($, claims)), ...foreign.claims.map(c => [c.path, c] as const)]
   const allNotes = await read($, notes)
   const line = (n: OrchestraNote) => `${n.from}${n.to ? ` -> ${n.to}` : ''}: ${n.text}`
   const owned = input.files ?? []
@@ -811,7 +899,7 @@ Task from ${from}:
 ${input.task}
 
 Files you own: ${owned.length > 0 ? owned.join(', ') : 'none named; change only what the task needs'}.
-${input.write === false ? 'This is a read-only task: change no files.\n' : ''}Files other agents hold right now (do not edit them): ${held.filter(([, c]) => c.label !== label).map(([p, c]) => `${p} (${c.label})`).join(', ') || 'none'}.
+${input.write === false ? 'This is a read-only task: change no files.\n' : ''}${input.provider === 'agy' ? 'Shell commands are not available here: use file tools only, and list in your report the checks someone else must run.\n' : ''}Files other agents hold right now (do not edit them): ${held.filter(([, c]) => c.label !== label).map(([p, c]) => `${p} (${c.label})`).join(', ') || 'none'}.
 Other agents running: ${live.map(a => `${a.label} [${PROVIDER_NAMES[a.provider]}] ${oneLine(a.task, 80)}`).join('; ') || 'none'}.
 Notes for you: ${allNotes.filter(n => n.to === label || n.to === group).map(line).join(' | ') || 'none'}.
 Recent board: ${allNotes.slice(-8).map(n => oneLine(line(n), 200)).join(' | ') || 'empty'}.
@@ -843,10 +931,6 @@ const runExternal = async ($: EngineInterface, id: string, input: DelegateInput,
   let stderr = ''
   let ended: { code: number | null; signal: string | null } = { code: null, signal: null }
   const known = new Set(input.files ?? [])
-  // OpenCode and Kimi report paths relative to the project; claims are absolute like the Claude agents' edits.
-  const cwd = await $.session.cwd().catch(() => '')
-  const absolute = (path: string) => (path.startsWith('/') || cwd === '' ? path : `${cwd.replace(/\/$/, '')}/${path.replace(/^\.\//, '')}`)
-
   const apply = async (fact: StreamFact) => {
     if (fact.text) streamed += fact.text
     if (fact.finalText) finalText = fact.finalText
@@ -859,22 +943,27 @@ const runExternal = async ($: EngineInterface, id: string, input: DelegateInput,
     }
     if (fact.tokens) patch.tokens = fact.tokens
     if (fact.model) patch.model = fact.model
-    if (fact.premium) await countPremium($, fact.premium)
+    // The count stands for the default account, the only one whose usage the pane shows.
+    if (fact.premium && (input.signIn?.account ?? 'default') === 'default') await countPremium($, fact.premium)
     if (Object.keys(patch).length > 0) await patchAgent($, id, patch)
     const me = (await read($, agents))[id]
-    for (const path of (fact.read ?? []).map(absolute)) await touch($, path, id, input.write === false ? readRole(me) === 'reads' ? 'audits' : readRole(me) : readRole(me))
-    for (const path of (fact.edited ?? []).map(absolute)) await touch($, path, id, 'edits')
-    for (const path of (fact.edited ?? []).map(absolute)) {
+    // OpenCode and Kimi report paths relative to the project; claims are absolute like the Claude agents' edits.
+    const edited = await Promise.all((fact.edited ?? []).map(path => absolutePath($, path)))
+    for (const path of await Promise.all((fact.read ?? []).map(path => absolutePath($, path)))) await touch($, path, id, input.write === false ? readRole(me) === 'reads' ? 'audits' : readRole(me) : readRole(me))
+    for (const path of edited) await touch($, path, id, 'edits')
+    for (const path of edited) {
       if (known.has(path)) continue
       known.add(path)
       // The CLI edits outside the guard; claiming what it touches warns the Claude agents off.
       await update($, claims, all => (all[path] ? all : { ...all, [path]: { agentId: id, label } }))
       await logEvent($, { kind: 'claim', from: label, text: `editing ${fileName(path)}` })
+      const other = (await read($, claims))[path]?.agentId === id ? await claimShared($, id, label, [path]) : undefined
+      if (other) await logEvent($, { kind: 'blocked', from: label, to: other.label, text: `edited ${fileName(path)}, held there` })
     }
   }
 
   try {
-    const child = $.process.spawn({ argv: viaShell(argvFor(effortInName(input.model ?? '') ? { ...input, effort: undefined } : input, prompt, reportPath)) })
+    const child = $.process.spawn({ argv: viaShell(withAccount(argvFor(effortInName(input.model ?? '') ? { ...input, effort: undefined } : input, prompt, reportPath), input.signIn)) })
     const it = child[Symbol.asyncIterator]()
     for (;;) {
       const step = await it.next()
@@ -907,7 +996,7 @@ const runExternal = async ($: EngineInterface, id: string, input: DelegateInput,
   const report = (typeof written === 'string' && written.trim() ? written : finalText || streamed).trim()
   const exitFailed = error !== '' || (ended.code !== null && ended.code !== 0)
   const failed = exitFailed || report === ''
-  const why = exitFailed
+  let why = exitFailed
     ? error || `exit ${ended.code}; ${oneLine(stderr.split('\n').filter(l => !/^\d{4}-\d\d-\d\dT/.test(l)).join(' '), 300)}`
     : report === ''
       ? `ended without a report (last step: ${trail.at(-1) ?? 'none'})`
@@ -915,14 +1004,15 @@ const runExternal = async ($: EngineInterface, id: string, input: DelegateInput,
   const agent = (await read($, agents))[id]
   // A stop is the person's choice, not a refusal: it neither blocks the model nor retries.
   const refused =
-    exitFailed && error !== 'stopped' ? await blockRefused($, provider, input.model ?? 'default', `${error}\n${stderr}`).catch(() => undefined) : undefined
+    exitFailed && error !== 'stopped' ? await blockRefused($, provider, input.model ?? 'default', `${error}\n${stderr}`, input.signIn).catch(() => undefined) : undefined
+  if (refused) why += otherAccounts(provider, input.signIn)
   // A refused model gets one retry on another model of the same CLI and tier before anyone hears of it.
   const mayRetry = refused === 'model' && !input.retried && (input.allowFallback || input.autoSelected)
     && known.size === (input.files?.length ?? 0) && (input.write === false || trail.length === 0)
   const again = { ...input, model: undefined, ...(input.autoEffort ? { effort: undefined } : {}) }
   const next = mayRetry ? input.autoSelected
     ? ((await recommend($, again)).selected ?? (input.tier ? undefined : (await recommend($, { ...again, tier: 'small' })).selected))?.model
-    : fallbackFor(await liveCatalog($), provider, input.model ?? '')
+    : fallbackFor(await liveCatalog($, usedAccounts(input)), provider, input.model ?? '')
     : undefined
   if (next !== undefined && next.id !== input.model) {
     const { effort: _, ...rest } = input
@@ -941,7 +1031,7 @@ const runExternal = async ($: EngineInterface, id: string, input: DelegateInput,
     reportPath,
     `# ${label} — ${failed ? 'FAILED' : 'finished'}
 
-- Agent: ${PROVIDER_NAMES[provider]} · ${agent?.model ?? input.model ?? 'default'} · effort ${agent?.effort ?? '-'}
+- Agent: ${PROVIDER_NAMES[provider]} · ${agent?.model ?? input.model ?? 'default'} · effort ${agent?.effort ?? '-'}${agent?.account ? ` · account ${agent.account}` : ''}
 - Group: ${agent?.group ?? GENERAL}
 - Asked by: ${from} · report for: ${reader}${input.review ? ` · reviewed by: ${PROVIDER_NAMES[input.review]}` : ''}
 ${input.retriedFrom ? `- Retried: ${input.retriedFrom} was refused by the account, ran on ${input.model}\n` : ''}${failed ? `- Problem: ${why}\n` : ''}
@@ -985,7 +1075,7 @@ ${exitFailed && stderr.trim() ? `\n## stderr (tail)\n\`\`\`\n${stderr.trim().sli
       reviewLine = `\nReview: ${String(started.result)}`
     }
   }
-  await writeBoardFile($).catch(() => {})
+  await syncShared($).catch(() => {})
   await showStatus($)
   void loadQuotas($).catch(() => {})
   if (from === 'orchestrator') {
@@ -996,23 +1086,26 @@ ${exitFailed && stderr.trim() ? `\n## stderr (tail)\n\`\`\`\n${stderr.trim().sli
 }
 
 /** Sends one prompt to a model the coordinator explicitly selected. */
-const probeModels = async ($: EngineInterface, provider?: OrchestraExternal, model?: string) => {
+const probeModels = async ($: EngineInterface, { provider, model, account }: DelegateInput) => {
   if (!provider || !model) return 'Select one provider and one model to probe. The probe uses that account.'
   if (provider === 'junie') return 'Junie print mode has no read-only probe. Use doctor for its published catalog.'
+  const { error: noAccount, signIn } = await signInFor($, provider, account)
+  if (noAccount) return noAccount
   await loadCatalog($)
   const selected = (await read($, catalog)).find(m => !m.stale && m.provider === provider && m.id === model)
   if (!selected) return 'The selected CLI did not advertise that model.'
   const ask: DelegateInput = { provider, model, write: false, ...(selected.efforts.includes('low') ? { effort: 'low' } : {}) }
-  const run = await $.process.run(viaShell(argvFor(ask, 'Reply with exactly: OK')), { timeoutMs: 120_000 })
+  const run = await $.process.run(viaShell(withAccount(argvFor(ask, 'Reply with exactly: OK'), signIn)), { timeoutMs: 120_000 })
     .catch(err => ({ exitCode: 1, stdout: '', stderr: String(err) }))
   const error = run.stdout.split('\n').map(line => readStreamLine(provider, line).error).find(Boolean) ?? ''
-  const name = `${provider}:${model}`
+  const key = keyOf(provider, signIn)
+  const name = `${key}:${model}`
   if (run.exitCode === 0 && !error) {
-    await changeBlocks($, ({ [name]: _a, [provider]: _b, ...rest }) => rest)
+    await changeBlocks($, ({ [name]: _a, [key]: _b, ...rest }) => rest)
     return `ok ${name}`
   }
   const said = `${error}\n${run.stderr}`.split('\n').filter(line => line.trim())
-  const refused = await blockRefused($, provider, model, said.join('\n'))
+  const refused = await blockRefused($, provider, model, said.join('\n'), signIn)
   return `${refused ? 'refused' : 'failed'} ${name}: ${oneLine(said.find(line => REFUSAL_RE.test(line)) ?? said.at(-1) ?? `exit ${run.exitCode}`, 110)}`
 }
 
@@ -1020,7 +1113,12 @@ const startExternal = async ($: EngineInterface, input: DelegateInput) => {
   const provider = input.provider
   if (provider === undefined || !EXTERNAL.includes(provider)) return { result: `Error: provider must be one of ${EXTERNAL.map(p => `"${p}"`).join(', ')}.` }
   if (!input.task?.trim()) return { result: 'Error: task is required.' }
-  const known = (await liveCatalog($)).filter(m => m.provider === provider)
+  const { error, signIn } = await signInFor($, provider, input.account?.trim() || undefined)
+  if (error) return { result: error }
+  const files = [...new Set(await Promise.all((input.files ?? []).map(path => absolutePath($, path))))]
+  input = { ...input, signIn, ...(input.files ? { files } : {}) }
+  const others = otherAccounts(provider, signIn)
+  const known = (await liveCatalog($, usedAccounts(input))).filter(m => m.provider === provider)
   if (provider === 'junie' && input.write === false) return { result: 'Error: Junie CLI cannot enforce a read-only task in print mode.' }
   if (input.fast && provider !== 'codex') return { result: 'Error: fast is only supported by Codex.' }
   // A reviewer runs read-only after the task: one that cannot must be refused before the task spends anything.
@@ -1035,7 +1133,7 @@ const startExternal = async ($: EngineInterface, input: DelegateInput) => {
   }
   if (known.length === 0) return { result: `Error: ${provider} is not installed or reported no models on this machine.` }
   const open = known.filter(m => m.blocked === undefined)
-  if (open.length === 0) return { result: `Error: ${provider} is refusing this account right now (${known[0]?.blocked}). Use another provider.` }
+  if (open.length === 0) return { result: `Error: ${provider} is refusing this account right now (${known[0]?.blocked}). Use another provider.${others}` }
   if (!input.model) {
     const ranked = await recommend($, input)
     const route = !ranked.selected && !input.tier ? await recommend($, { ...input, tier: 'small' }) : ranked
@@ -1052,12 +1150,12 @@ const startExternal = async ($: EngineInterface, input: DelegateInput) => {
     return { result: `Error: effort "${input.effort}" is unavailable for "${input.model}". Supported: ${embedded ?? (picked?.efforts.join(', ') || 'none')}.` }
   }
   if (picked?.blocked !== undefined) {
-    return { result: `Error: ${provider} model "${input.model}" was refused by this account (${picked.blocked}). Available: ${open.map(m => m.id).join(', ')}.` }
+    return { result: `Error: ${provider} model "${input.model}" was refused by this account (${picked.blocked}). Available: ${open.map(m => m.id).join(', ')}.${others}` }
   }
 
   const live = await read($, agents)
   const from = input.agentId === undefined ? 'orchestrator' : (live[input.agentId]?.label ?? input.agentId)
-  const taken = input.files ?? []
+  const taken = files
   const held = await read($, claims)
   const busy = taken.filter(path => live[held[path]?.agentId ?? '']?.isRunning)
   if (busy.length > 0) {
@@ -1073,17 +1171,24 @@ const startExternal = async ($: EngineInterface, input: DelegateInput) => {
   const takesEffort = TAKES_EFFORT.includes(provider)
   const effort = effortInName(model) ?? (takesEffort ? (input.effort ?? 'default') : '-')
   const window = picked?.window ?? 0
+  const account = signIn && signIn.account !== 'default' ? signIn.account : undefined
 
   await update($, agents, all => ({
     ...all,
-    [id]: { id, label, type: provider, group, provider, model, effort: input.fast ? `${effort} · fast` : effort, tokens: 0, window, task: oneLine(input.task ?? '', 160), from, doing: 'starting', isRunning: true },
+    [id]: { id, label, type: provider, group, provider, model, effort: input.fast ? `${effort} · fast` : effort, tokens: 0, window, task: oneLine(input.task ?? '', 160), from, doing: 'starting', isRunning: true, ...(account ? { account } : {}) },
   }))
   await update($, claims, all => ({ ...all, ...Object.fromEntries(taken.map(path => [path, { agentId: id, label }])) }))
+  const other = taken.length > 0 ? await claimShared($, id, label, taken) : undefined
+  if (other) {
+    await update($, claims, all => Object.fromEntries(Object.entries(all).filter(([, c]) => c.agentId !== id)))
+    await update($, agents, ({ [id]: _, ...rest }) => rest)
+    return { result: `Not started: ${other.path} is held by "${other.label}" in another host. Pick other files or wait for that agent.` }
+  }
   await logEvent($, { kind: 'spawn', from, to: label, text: `${PROVIDER_NAMES[provider]} · ${model} · ${oneLine(input.task ?? '', 80)}` })
   await showStatus($)
 
   const reportPath = `${DIR}/reports/${stamp(await $.clock.now())}-${id}.md`
-  await writeBoardFile($).catch(() => {})
+  await syncShared($).catch(() => {})
   const prompt = await externalPrompt($, input, label, from, group, reportPath)
   // Runs on after the tool answers; the module unloading kills the child.
   void runExternal($, id, input, label, from, prompt, reportPath).catch(async err => {
@@ -1093,7 +1198,7 @@ const startExternal = async ($: EngineInterface, input: DelegateInput) => {
     await $.prompt.submit({ text: `orchestra: external agent "${label}" crashed in the mod: ${String(err)}` }).catch(() => {})
   })
   return {
-    result: `Started ${PROVIDER_NAMES[provider]} agent "${label}" (id ${id}, model ${model}, effort ${effort}) in the background. Its report goes to ${reportPath} and to the board for ${input.reportTo ?? from}${from === 'orchestrator' ? ', and comes back to you as a message' : ''}${input.review ? `; a ${PROVIDER_NAMES[input.review]} reviewer checks it when it finishes` : ''}. Stop it with action "stop", id "${id}".`,
+    result: `Started ${PROVIDER_NAMES[provider]} agent "${label}" (id ${id}, model ${model}, effort ${effort}${account ? `, account ${account}` : ''}) in the background. Its report goes to ${reportPath} and to the board for ${input.reportTo ?? from}${from === 'orchestrator' ? ', and comes back to you as a message' : ''}${input.review ? `; a ${PROVIDER_NAMES[input.review]} reviewer checks it when it finishes` : ''}. Stop it with action "stop", id "${id}".`,
   }
 }
 
@@ -1121,14 +1226,15 @@ const recommend = async ($: EngineInterface, input: DelegateInput) => {
   const now = await $.clock.now()
   const profile = await $.store.get('routingProfile').catch(() => undefined)
   const history = await $.store.get('routingHistory').catch(() => undefined)
-  const currentModels = await liveCatalog($)
+  const use = usedAccounts(input)
+  const currentModels = await liveCatalog($, use)
   const allowHost = input.provider === undefined && input.tier === 'small'
   const native = allowHost ? ['haiku', 'sonnet', 'opus'].map(id => ({ ...autoModel('claude'), id, efforts: ['low', 'medium', 'high'] })) : []
   return chooseRoute([...native, ...currentModels], {
     host: 'claude', provider: input.provider, model: input.model, effort: input.effort,
     tier: input.tier, kind: input.kind, contextTokens: input.contextTokens, maxOutputTokens: input.maxOutputTokens,
     eligibleProviders: (allowHost ? PROVIDER_ORDER : EXTERNAL).filter(p => input.write !== false || p !== 'junie'),
-  }, { profile: profile as NonNullable<Parameters<typeof chooseRoute>[2]>['profile'], history: history as NonNullable<Parameters<typeof chooseRoute>[2]>['history'], usage: await read($, quotas), now })
+  }, { profile: profile as NonNullable<Parameters<typeof chooseRoute>[2]>['profile'], history: history as NonNullable<Parameters<typeof chooseRoute>[2]>['history'], usage: defaultUsage(await read($, quotas), use), now })
 }
 
 export const register: Register = on => {
@@ -1172,6 +1278,7 @@ export const register: Register = on => {
           allowFallback: { type: 'boolean', description: 'Allow a retry with another model after a refusal.' },
           fast: { type: 'boolean', description: 'Codex only: priority tier, about 2x speed at higher usage.' },
           write: { type: 'boolean', description: 'false runs it read-only (review, survey, plan). Default true.' },
+          account: { type: 'string', description: 'A named sign-in of that CLI; omit for the active one of this project.' },
           files: { type: 'array', items: { type: 'string' }, description: 'Absolute paths it owns; claimed for it until it finishes.' },
           group: { type: 'string', description: 'The group it works in (set its goal with mcp__orchestra__board action "group"); default the caller\'s group.' },
           reportTo: { type: 'string', description: 'Agent or group that reads and acts on its report (a note with the report path is posted to it); default whoever called.' },
@@ -1183,6 +1290,8 @@ export const register: Register = on => {
     })
     await $.command.register({ name: 'orchestra', description: 'Show the orchestra pane; "/orchestra lean on|off" toggles lean mode' })
     void $.ui.open({ id: PANE, title: 'Orchestra' })
+    // Any provider reads them all: the routing prompt needs the active accounts from the first turn.
+    await signInFor($, 'codex')
     const { rateLimits, context } = await $.session.usage()
     // A resumed session already has a filled window: show it before the first new reply names the model.
     if (context.tokens !== undefined && (await read($, main)) === null) {
@@ -1199,6 +1308,10 @@ export const register: Register = on => {
     }
     // Keeps the reset countdowns current between measurements.
     $.clock.every(60_000, () => $.ui.invalidate('ui.render'))
+    // The other hosts take a snapshot older than 10 minutes for a session that ended.
+    $.clock.every(60_000, () => void (async () => {
+      if (isReleasePending || Object.values(await read($, agents)).some(a => a.isRunning)) await syncShared($)
+    })().catch(() => {}))
     // Each CLI's own usage screen, read in a hidden terminal: now, then every 15 minutes and after each run.
     void loadQuotas($).catch(() => {})
     $.clock.every(900_000, () => void loadQuotas($).catch(() => {}))
@@ -1218,6 +1331,12 @@ export const register: Register = on => {
 
   on('ui.close', async ($, e, next) => {
     if (e.id === PANE && e.origin.kind === 'person') await $.store.set('paneClosed', true).catch(() => {})
+    return next(e)
+  })
+
+  // Turned off with the session going on: its children died, and the process that holds the claims did not.
+  on('session.end', async ($, e, next) => {
+    if (e.reason === 'unload') await bridge($, 'release', {})
     return next(e)
   })
 
@@ -1244,7 +1363,7 @@ export const register: Register = on => {
   on('prompt.compose', async ($, e, next) => {
     const { sections } = await next(e)
     const now = await $.clock.now()
-    const text = routing(await liveCatalog($), usageLines(await read($, limits), await read($, quotas), await premiumUsed($), now), now)
+    const text = routing(await liveCatalog($), [...usageLines(await read($, limits), defaultUsage(await read($, quotas)), await premiumUsed($), now), ...accountLines()], now)
     const lean = (await isLean($)) ? [{ id: 'orchestra:lean', text: LEAN_ORCHESTRATOR, scope: 'session' as const }] : []
     return { sections: [...sections, { id: 'orchestra:routing', text, scope: 'session' as const }, ...lean] }
   })
@@ -1336,9 +1455,10 @@ export const register: Register = on => {
       await postNote($, { from: label, ...(to ? { to } : {}), text: input.text })
       return { result: 'Posted.' }
     }
+    await syncShared($).catch(() => {})
     const all = await read($, notes)
     const line = (n: OrchestraNote) => `${n.from}${n.to ? ` → ${n.to}` : ''}: ${n.text}`
-    const mine = all.filter(n => n.to === label || (me !== undefined && n.to === me.group)).slice(-10)
+    const mine = all.filter(n => n.to === label || (input.agentId === undefined && n.to === 'claude') || (me !== undefined && n.to === me.group)).slice(-10)
     const forMe = mine.map(line)
     // What is already under "For you" is not repeated; the rest of the board is the last 8 notes, one line each.
     const others = all.filter(n => !mine.includes(n)).slice(-8).map(n => oneLine(line(n), 200))
@@ -1347,7 +1467,7 @@ export const register: Register = on => {
     const goals = [...new Set([...Object.keys(declared), ...everyone.map(a => a.group)])].map(
       name => `${name}: ${goalOf(name, declared, everyone.filter(a => a.group === name)) ?? ''}`,
     )
-    const held = Object.entries(await read($, claims)).map(([path, c]) => `${path}: ${c.label}`)
+    const held = [...Object.entries(await read($, claims)).map(([path, c]) => `${path}: ${c.label}`), ...foreign.claims.map(c => `${c.path}: ${c.label} (another host)`)]
     const running = Object.values(await read($, agents))
       .filter(a => a.isRunning)
       .map(a => `${a.group} / ${a.label} [${PROVIDER_NAMES[a.provider]} ${short(a.model)}]: ${a.doing}`)
@@ -1368,7 +1488,7 @@ export const register: Register = on => {
       return { result: `Stopping "${agent.label}"; it ends on its next output.` }
     }
     if (action === 'route') return { result: JSON.stringify(await recommend($, input)) }
-    if (action === 'probe') return { result: await probeModels($, input.provider, input.model) }
+    if (action === 'probe') return { result: await probeModels($, input) }
     if (action === 'list') {
       const ext = Object.values(await read($, agents)).filter(a => a.provider !== 'claude')
       return {
@@ -1388,12 +1508,13 @@ export const register: Register = on => {
     const readPath = readField === undefined ? undefined : input[readField]
     // A Grep over a folder is not a document read; a path with an extension is.
     if (me !== undefined && typeof readPath === 'string' && /\.[\w]+$/.test(readPath)) {
-      await touch($, readPath, me, readRole((await read($, agents))[me]))
+      await touch($, await absolutePath($, readPath), me, readRole((await read($, agents))[me]))
     }
 
     const field = EDIT_TOOLS[String(e.tool)]
-    const path = field === undefined ? undefined : input[field]
-    if (typeof path !== 'string') return next(e)
+    const given = field === undefined ? undefined : input[field]
+    if (typeof given !== 'string') return next(e)
+    const path = await absolutePath($, given)
 
     const live = await read($, agents)
     const owner = (all: Record<string, OrchestraClaim>) => {
@@ -1401,15 +1522,19 @@ export const register: Register = on => {
       return held !== undefined && held.agentId !== me && live[held.agentId]?.isRunning ? held : undefined
     }
     const myLabel = me === undefined ? 'orchestrator' : (live[me]?.label ?? me)
-    if (me !== undefined) {
-      // The orchestrator takes no claims; a subagent claims the file unless a live agent holds it.
-      const wasMine = (await read($, claims))[path]?.agentId === me
-      await update($, claims, all => (owner(all) ? all : { ...all, [path]: { agentId: me, label: myLabel } }))
-      if (!wasMine && (await read($, claims))[path]?.agentId === me) {
+    // The orchestrator takes no claims; a subagent claims the file unless a live agent holds it.
+    const wasMine = me !== undefined && (await read($, claims))[path]?.agentId === me
+    if (me !== undefined) await update($, claims, all => (owner(all) ? all : { ...all, [path]: { agentId: me, label: myLabel } }))
+    let held: { label: string } | undefined = owner(await read($, claims))
+    // Memory answers first; the other hosts are asked only about a file this agent does not hold yet.
+    if (held === undefined && !wasMine) {
+      held = me === undefined ? await foreignOwner($, path) : await claimShared($, me, myLabel, [path])
+      if (me !== undefined && held !== undefined) {
+        await update($, claims, all => Object.fromEntries(Object.entries(all).filter(([p, c]) => p !== path || c.agentId !== me)))
+      } else if (me !== undefined) {
         await logEvent($, { kind: 'claim', from: myLabel, text: `editing ${fileName(path)}` })
       }
     }
-    const held = owner(await read($, claims))
     if (held === undefined && me !== undefined) {
       const edits = Array.isArray(input.edits) ? (input.edits as Record<string, unknown>[]) : [input]
       const symbols = e.tool === 'Write' ? ['whole file'] : edits.map(x => symbolOf(x.old_string) ?? symbolOf(x.new_string)).filter((x): x is string => x !== undefined)
@@ -1535,10 +1660,11 @@ export const register: Register = on => {
     }
     const quotaBlock = (p: OrchestraExternal) => {
       const models = cat.filter(m => m.provider === p)
-      const q = usageBy[p]
-      const wide = liveBlock(p)
+      const key = keyOf(p)
+      const q = key === p ? usageBy[p] : undefined
+      const wide = liveBlock(key)
       const modelBlocks = models.flatMap(m => {
-        const b = liveBlock(`${p}:${m.id}`)
+        const b = liveBlock(`${key}:${m.id}`)
         return b ? [[m.id, b] as const] : []
       })
       if (models.length === 0 && q === undefined && wide === undefined) return null
@@ -1578,7 +1704,7 @@ export const register: Register = on => {
           {modelBlocks.length > 6 && <Text dimColor>{'  '}…and {modelBlocks.length - 6} more blocked</Text>}
           <Text dimColor>
             {'  '}
-            {q ? `read ${clockAt(q.at, now)} from ${q.source}` : NO_USAGE[p]}
+            {q ? `read ${clockAt(q.at, now)} from ${q.source}` : key === p ? NO_USAGE[p] : `account ${signIns[p]!.account}: usage not read here`}
           </Text>
         </Box>
       )

@@ -49,17 +49,20 @@ async function start(project) {
   }
   const event = JSON.parse(input)
   if (event.hook_event_name !== 'SessionStart' || !isAbsolute(event.cwd ?? '')) return
-  if (project && await realpath(event.cwd).catch(() => undefined) !== project) return
+  if (project && await realpath(event.cwd).catch(() => undefined) !== await realpath(project).catch(() => project)) return
   const ws = await workspace(event.cwd, false).catch(() => null)
   const ui = ws ? await ws.readMeta('ui', null).catch(() => null) : null
   const uiHint = ui?.url
     ? `Live Orchestra Web UI: ${ui.url}.`
     : 'Call the `ui` or `panel` MCP tool to open/get the live local Orchestra Web UI URL.'
+  const handoff = ws ? await ws.readMeta('handoff', {}) : {}
+  const hint = Object.entries(handoff ?? {}).some(([host, checkpoint]) => host !== 'codex' && Date.now() - checkpoint?.at < 86_400_000 && checkpoint?.at <= Date.now())
+    ? ' If the person wants to continue earlier work, call the handoff tool with action read.' : ''
   console.log(JSON.stringify({
     systemMessage: 'Orchestra activo · Codex',
     hookSpecificOutput: {
       hookEventName: 'SessionStart',
-      additionalContext: `${uiHint} ${PORTABLE_SYSTEM_RULES}`,
+      additionalContext: `${uiHint}${hint} ${PORTABLE_SYSTEM_RULES}`,
     },
   }))
 }

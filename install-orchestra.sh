@@ -14,13 +14,15 @@ node=$(command -v "$node")
 [ "$host" ] || { echo "Usage: $0 codex|agy|copilot|gemini|qwen|claude|opencode|junie|kimi [project]" >&2; exit 2; }
 
 # Use the host CLI's installer where available. Registration is scoped to this project where supported.
-set -- "$node" "$root/orchestra.mjs" mcp --host "$host" --cwd "$project"
+set -- "$node" "$root/orchestra.mjs" mcp --host "$host"
+# These register once for the person: without a project, the server works in the folder of each session.
+case "$host" in
+  codex|agy|copilot|opencode|junie|kimi) [ -z "$pinned" ] || set -- "$@" --cwd "$project" ;;
+  *) set -- "$@" --cwd "$project" ;;
+esac
 cd -- "$project"
 case "$host" in
   codex)
-    if [ -z "$pinned" ]; then
-      set -- "$node" "$root/orchestra.mjs" mcp --host codex
-    fi
     codex mcp add orchestra -- "$@"
     if [ -n "$pinned" ]; then
       "$node" "$root/runtime/codex-session.mjs" install "$project"

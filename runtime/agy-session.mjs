@@ -47,7 +47,10 @@ async function handleStart(project) {
   const uiHint = ui?.url
     ? `Live Orchestra Web UI: ${ui.url} (and Antigravity sidecar pill [Orchestra](sidecar://orchestra/orchestra_panel/) when in desktop/IDE).`
     : 'Call mcp__orchestra__ui (or mcp__orchestra__panel) for the live local Web UI URL.'
-  const msg = `Orchestra active (Antigravity). ${uiHint} ${PORTABLE_SYSTEM_RULES}`
+  const handoff = ws ? await ws.readMeta('handoff', {}) : {}
+  const hint = Object.entries(handoff ?? {}).some(([host, checkpoint]) => host !== 'agy' && Date.now() - checkpoint?.at < 86_400_000 && checkpoint?.at <= Date.now())
+    ? ' If the person wants to continue earlier work, call the handoff tool with action read.' : ''
+  const msg = `Orchestra active (Antigravity). ${uiHint}${hint} ${PORTABLE_SYSTEM_RULES}`
   console.log(JSON.stringify({
     injectSteps: [{ systemMessage: { systemMessage: msg } }],
   }))
@@ -65,29 +68,32 @@ async function handlePreTool() {
   const ws = await workspace(cwd, false).catch(() => null)
   if (!ws) return console.log('{}')
 
-  const conflict = await checkClaim(ws, target, process.env.ORCHESTRA_RUN_ID, event.conversationId)
-  if (conflict) {
-    const events = await ws.readMeta('events', []).catch(() => [])
+  const findConflict = () => checkClaim(ws, target, process.env.ORCHESTRA_RUN_ID, event.conversationId)
+  const deny = async conflict => {
     const actor = process.env.ORCHESTRA_RUN_ID || `agy:${String(event.conversationId ?? 'session').slice(0, 8)}`
     const ownerLabel = conflict.label ?? conflict.id ?? 'another agent'
-    await ws.writeMeta('events', [
-      ...events,
+    await ws.updateMeta('events', [], events => [...events,
       { kind: 'blocked', from: actor, to: ownerLabel, text: `wants ${target}`, at: Date.now() },
     ].slice(-60)).catch(() => {})
-    return console.log(JSON.stringify({
+    console.log(JSON.stringify({
       decision: 'deny',
       reason: `orchestra: ${target} is being edited by "${ownerLabel}". Post to orchestra board or wait until that agent finishes.`,
     }))
   }
+  const conflict = await findConflict()
+  if (conflict) return deny(conflict)
 
   // Only subagents / child sessions claim files automatically so interactive top-level edits don't block the user.
   if (process.env.ORCHESTRA_CHILD === '1' && event.conversationId) {
     const id = process.env.ORCHESTRA_RUN_ID || `agy-${String(event.conversationId).slice(0, 8)}`
-    await claimSingle(ws, target, id, {
+    const claimed = await claimSingle(ws, target, id, {
       pid: process.ppid,
       label: `agy:${String(event.conversationId).slice(0, 8)}`,
       conversationId: event.conversationId,
-    }).catch(() => {})
+    }).catch(() => false)
+    // Someone else took it between the check and the claim. Any other failure of ours never blocks an edit.
+    const winner = claimed ? undefined : await findConflict()
+    if (winner) return deny(winner)
   }
   return console.log('{"decision":"allow"}')
 }
@@ -117,7 +123,7 @@ async function handlePostTool() {
       : symbolOf(args.TargetContent ?? args.ReplacementContent ?? args.CodeContent ?? args.old_string ?? args.new_string))
     : undefined
 
-  const touches = await ws.readMeta('touches', {}).catch(() => ({}))
+  await ws.updateMeta('touches', {}, touches => {
   const file = touches[canonical] ?? {}
   const prev = file[agentKey]
   const symbols = sym && !(prev?.symbols ?? []).includes(sym) ? [...(prev?.symbols ?? []), sym].slice(-5) : (prev?.symbols ?? [])
@@ -131,7 +137,8 @@ async function handlePostTool() {
   }
   const keys = Object.keys(next)
   const trimmed = keys.length > 80 ? Object.fromEntries(keys.slice(-80).map(k => [k, next[k]])) : next
-  await ws.writeMeta('touches', trimmed).catch(() => {})
+  return trimmed
+  }).catch(() => {})
   return console.log('{}')
 }
 

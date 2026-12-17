@@ -18,6 +18,10 @@ You can use it in three ways, and all three share the same routing, the same boa
 
 If two hosts work in the same folder (for example Claude Code and Codex), they see the same board, reports and claims in `.orchestra/`.
 
+**Out of quota halfway?** Open another agent in the same folder and say "continue what I had in Codex". The `handoff` tool gives it your requests, the last answers, the changed files and the git state, in 6 KB at most and without spending model quota.
+
+**More than one account?** Add each one with `node orchestra.mjs account add codex work`, sign in once with the CLI itself, and pick which one each project uses. Every account keeps its own models and quota. Check your provider's terms first: some forbid using several accounts to get around limits. [Details in PORTABLE.md](PORTABLE.md#varias-cuentas-por-proveedor)
+
 ---
 
 ### What's inside
@@ -26,7 +30,7 @@ If two hosts work in the same folder (for example Claude Code and Codex), they s
 |---|---|
 | `hooks/register.tsx` | The Claude Code mod: routing, the `delegate` tool, the board, the file guard, the Haiku relay, lean mode and the pane. |
 | `orchestra.mjs` | The portable CLI and MCP server for every other host. |
-| `runtime/` | The code the mod and the MCP server share: how each CLI is launched and read (`providers.ts`), the router (`router.ts`), refusal parsing and lean rules (`text.ts`), claims, runs and the board (`workspace.mjs`), and the web panel (`web/`). |
+| `runtime/` | The code the mod and the MCP server share: how each CLI is launched and read (`providers.ts`), the router (`router.ts`), refusal parsing and lean rules (`text.ts`), claims, runs and the board (`workspace.mjs`), the accounts (`accounts.mjs`), the handoff (`handoff.mjs`), the terminal and MCP panel (`panel-text.mjs`), what the mod shares on disk (`bridge.mjs`), and the web panel (`web/`). |
 | `skills/skill/SKILL.md` | The skill: efficiency and orchestration rules. |
 | `install-orchestra.sh` | Registers the MCP server in a host (`codex`, `agy`, `copilot`, `gemini`, `qwen`, `claude`, `opencode`, `junie`, `kimi`). |
 | `install-skill.sh` | Copies the skill into the skill folders of the agents installed on your machine. |
@@ -168,9 +172,10 @@ These folders can change between CLI versions. If the script doesn't find yours,
 
 ### Security
 
-- **orchestra never asks for, reads or stores credentials.** Each CLI uses the session you signed in yourself.
+- **orchestra never asks for, copies or stores credentials.** Each CLI uses the session you signed in yourself. To list Kimi's models it reads Kimi's `config.toml` and keeps only the model names.
+- **`handoff` gives one provider text from another provider's session.** It only runs when you or your agent call it, and it removes the secrets it recognizes.
 - **External agents in write mode can edit your project.** Use `write: false` for reviews and surveys. Each CLI keeps its own sandbox, and Antigravity's keeps commands inside the project. Junie cannot enforce read-only, so orchestra refuses read-only tasks for it. Kimi's read-only rests on its prompt, and the MCP server leaves it out of read-only work.
-- **The Claude Code file guard covers edits by Claude subagents.** External CLIs edit outside it, so orchestra claims the files you give them, and the ones it sees them touch, to warn the other agents off. Claims reject paths outside the project.
+- **The Claude Code file guard covers edits by Claude subagents, and refuses any edit in Claude Code to a file another host holds.** External CLIs edit outside it, so orchestra claims the files you give them, and the ones it sees them touch, to warn the other agents off. Claims reject paths outside the project.
 - **`.orchestra/`** holds the reports, the board and the claims. It has its own `.gitignore` and stays out of your commits.
 - **The Haiku relay sends long notes to Haiku,** on your Claude account, to condense them. You can turn it off in the pane.
 - **The web panel listens on localhost only.**
@@ -215,6 +220,10 @@ Lo puedes usar de tres formas, y las tres comparten el mismo reparto, el mismo t
 
 Si dos hosts trabajan en la misma carpeta (por ejemplo Claude Code y Codex), ven el mismo tablero, los mismos informes y las mismas reservas en `.orchestra/`.
 
+**¿Te quedaste sin cuota a la mitad?** Abre otro agente en la misma carpeta y pídele «sigue lo que tenía en Codex». La herramienta `handoff` le da tus pedidos, las últimas respuestas, los archivos cambiados y el estado de git, en 6 KB como máximo y sin gastar cuota de modelos.
+
+**¿Tienes más de una cuenta?** Agrega cada una con `node orchestra.mjs account add codex trabajo`, inicia sesión una vez con el propio CLI y elige cuál usa cada proyecto. Cada cuenta conserva sus modelos y su cuota. Revisa antes las condiciones de tu proveedor: algunos prohíben usar varias cuentas para evitar límites. [Detalles en PORTABLE.md](PORTABLE.md#varias-cuentas-por-proveedor)
+
 ---
 
 ### Qué incluye
@@ -223,7 +232,7 @@ Si dos hosts trabajan en la misma carpeta (por ejemplo Claude Code y Codex), ven
 |---|---|
 | `hooks/register.tsx` | El mod de Claude Code: reparto, herramienta `delegate`, tablero, guard de archivos, relay con Haiku, modo lean y panel. |
 | `orchestra.mjs` | La CLI portátil y el servidor MCP para los demás hosts. |
-| `runtime/` | El código que comparten el mod y el servidor MCP: cómo se lanza y se lee cada CLI (`providers.ts`), el router (`router.ts`), la lectura de rechazos y las reglas lean (`text.ts`), las reservas, los runs y el tablero (`workspace.mjs`), y el panel web (`web/`). |
+| `runtime/` | El código que comparten el mod y el servidor MCP: cómo se lanza y se lee cada CLI (`providers.ts`), el router (`router.ts`), la lectura de rechazos y las reglas lean (`text.ts`), las reservas, los runs y el tablero (`workspace.mjs`), las cuentas (`accounts.mjs`), el traspaso (`handoff.mjs`), el panel de terminal y MCP (`panel-text.mjs`), lo que el mod comparte en disco (`bridge.mjs`), y el panel web (`web/`). |
 | `skills/skill/SKILL.md` | La skill: reglas de eficiencia y de orquestación. |
 | `install-orchestra.sh` | Registra el servidor MCP en un host (`codex`, `agy`, `copilot`, `gemini`, `qwen`, `claude`, `opencode`, `junie`, `kimi`). |
 | `install-skill.sh` | Copia la skill en las carpetas de los agentes que tengas instalados. |
@@ -365,9 +374,10 @@ Las rutas pueden cambiar entre versiones de cada CLI. Si el script no detecta la
 
 ### Seguridad
 
-- **orchestra nunca pide, lee ni guarda credenciales.** Cada CLI usa la sesión que ya iniciaste tú.
+- **orchestra nunca pide, copia ni guarda credenciales.** Cada CLI usa la sesión que ya iniciaste tú. Para listar los modelos de Kimi lee su `config.toml` y se queda solo con los nombres.
+- **`handoff` le da a un proveedor texto de tu sesión con otro.** Solo corre cuando tú o tu agente lo llaman, y quita los secretos que reconoce.
 - **Los agentes externos en modo escritura pueden editar tu proyecto.** Usa `write: false` para revisiones y estudios. Cada CLI conserva su propio sandbox, y el de Antigravity limita los comandos al proyecto. Junie no puede garantizar solo lectura, así que orchestra le rechaza esas tareas. En Kimi, la solo lectura depende de su prompt, y el servidor MCP no le manda ese tipo de trabajo.
-- **El guard de archivos de Claude Code controla las ediciones de los subagentes de Claude.** Las CLIs externas editan fuera de él, así que orchestra reserva los archivos que les das, y los que va viendo que tocan, para avisar a los demás. Las reservas rechazan rutas fuera del proyecto.
+- **El guard de archivos de Claude Code controla las ediciones de los subagentes de Claude, y rechaza cualquier edición en Claude Code de un archivo que tenga otro host.** Las CLIs externas editan fuera de él, así que orchestra reserva los archivos que les das, y los que va viendo que tocan, para avisar a los demás. Las reservas rechazan rutas fuera del proyecto.
 - **`.orchestra/`** guarda los informes, el tablero y las reservas. Lleva su propio `.gitignore` y no entra en tus commits.
 - **El relay con Haiku envía las notas largas a Haiku**, con tu cuenta de Claude, para condensarlas. Se apaga desde el panel.
 - **El panel web solo escucha en localhost.**

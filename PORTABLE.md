@@ -1,6 +1,6 @@
 # Orchestra en Codex, Antigravity y otros CLI
 
-El plugin de Claude Code conserva su panel nativo. Los demás hosts usan el mismo panel portátil mediante la herramienta MCP `panel` o desde una terminal. Las dos superficies pueden leer los informes Markdown y el tablero de Claude Code en el proyecto. Las ejecuciones portátiles comparten estado entre hosts cuando apuntan a la misma carpeta. Usa un coordinador por conjunto de archivos cuando combines el plugin nativo y el servidor portátil.
+El plugin de Claude Code conserva su panel nativo. Los demás hosts usan el mismo panel portátil mediante la herramienta MCP `panel` o desde una terminal. Todos los hosts que abren la misma carpeta comparten reservas de archivos, notas, informes y tablero en `.orchestra/`, incluido el plugin de Claude Code.
 
 ## Inicio
 
@@ -25,15 +25,45 @@ El instalador registra MCP y un hook `SessionStart`. Abre Codex y revisa el hook
 
 Omite el segundo argumento para usar el directorio de cada sesión de Codex. Si indicas un directorio, el inicio automático y el servidor MCP quedan asociados a ese proyecto. El panel completo está disponible con `node orchestra.mjs panel --host codex --usage --watch`.
 
-Para AGY y otros hosts, registra MCP con el directorio que quieres usar:
+Para AGY, Copilot y otros hosts, registra MCP una vez. Sin directorio trabaja en la carpeta de cada sesión; con uno queda fijo en ese proyecto:
 
 ```sh
+sh install-orchestra.sh agy
 sh install-orchestra.sh agy /ruta/al/proyecto
 ```
 
 AGY y Copilot registran el servidor en la configuración de usuario. Gemini y Qwen usan configuración de proyecto. Claude usa configuración local al proyecto si eliges este modo en vez del plugin nativo. Reinicia el host después del registro.
 
-`sh install-orchestra.sh opencode|junie|kimi /ruta/al/proyecto` imprime la entrada de configuración que puedes incorporar al archivo MCP del host. Para Junie, usa `.junie/mcp/mcp.json` en el proyecto. Para OpenCode, integra la entrada en `opencode.json`. En otros clientes MCP registra como comando un Node compatible y como argumentos `/ruta/absoluta/orchestra.mjs mcp --cwd /ruta/al/proyecto`. Añade `--host HOST` solo si el host es uno de los proveedores conocidos (`codex`, `agy`, `copilot`, `gemini`, `qwen`, `claude`, `opencode`, `junie`, `kimi`). Con otro valor el servidor no arranca. Si el Node de PATH falla, indica otro ejecutable con `ORCHESTRA_NODE=/ruta/a/node` al registrar. Los permisos y la sesión de cada CLI siguen aplicando.
+`sh install-orchestra.sh opencode|junie|kimi /ruta/al/proyecto` imprime la entrada de configuración que puedes incorporar al archivo MCP del host. Para Junie, usa `.junie/mcp/mcp.json` en el proyecto. Para OpenCode, integra la entrada en `opencode.json` o usa `opencode mcp add --global orchestra -- node /ruta/absoluta/orchestra.mjs mcp --host opencode`. En otros clientes MCP registra como comando un Node compatible y como argumentos `/ruta/absoluta/orchestra.mjs mcp --cwd /ruta/al/proyecto`. Añade `--host HOST` solo si el host es uno de los proveedores conocidos (`codex`, `agy`, `copilot`, `gemini`, `qwen`, `claude`, `opencode`, `junie`, `kimi`). Con otro valor el servidor no arranca. Si el Node de PATH falla, indica otro ejecutable con `ORCHESTRA_NODE=/ruta/a/node` al registrar. Los permisos y la sesión de cada CLI siguen aplicando.
+
+## Seguir en otro agente
+
+Si a Codex se le acaba la cuota, abre Antigravity o Claude Code en la misma carpeta y pide: «sigue lo que tenía en Codex». El agente llama a la herramienta MCP `handoff` y recibe tu primer pedido, los últimos pedidos y respuestas, los archivos cambiados y el estado de git. Son 6 KB como máximo y no gasta cuota de modelos.
+
+```sh
+node orchestra.mjs handoff --from codex
+```
+
+Lee las sesiones que Codex, Antigravity y Claude Code ya guardan en tu equipo, solo las de esa carpeta. El texto pasa al proveedor del agente que lo pide, así que úsalo cuando quieras continuar ese trabajo ahí. Orchestra tacha las claves con formato conocido, pero no puede reconocer todos los secretos.
+
+## Varias cuentas por proveedor
+
+Puedes tener varias cuentas de Codex, Claude, Copilot, Kimi y Antigravity. Cada una vive en su propia carpeta, con su sesión, sus modelos y su cuota.
+
+```sh
+node orchestra.mjs account add codex trabajo --plan Plus
+```
+
+El comando crea la carpeta e imprime cómo iniciar sesión. Lo haces tú una vez, con el propio CLI. Orchestra no copia ni guarda credenciales.
+
+```sh
+node orchestra.mjs account use codex trabajo
+node orchestra.mjs account list
+```
+
+`account use` elige la cuenta activa en ese proyecto. También puedes elegirla en el panel web o nombrarla en una tarea con `--account trabajo`. `default` es la sesión normal del CLI. `account remove` olvida la cuenta y conserva su carpeta.
+
+Cuando una cuenta llega a su límite, Orchestra te dice qué otras tienes y espera tu decisión. No salta de una a otra por su cuenta: algunos proveedores prohíben usar varias cuentas para evitar límites, así que revisa sus condiciones.
 
 ## Selección y ejecución
 
@@ -52,7 +82,7 @@ Activa el perfil personal en Claude con `/orchestra profile personal`. En el run
 
 Ajusta `billing` a tu cuenta real. El ejemplo supone una suscripción para Qwen. Puedes omitir esa entrada. `executables` acepta rutas absolutas si necesita un launcher propio. `profile.prefer` admite IDs exactos o `proveedor:modelo` por nivel `small`, `medium`, `complex` o `critical`. Solo se consideran IDs anunciados. Una tarea pequeña en el mismo host devuelve `stay` y recomienda el modelo y esfuerzo sin abrir otro agente. El host aplica manualmente el cambio de modelo que ofrezca su interfaz.
 
-Usa `route` con `--kind implementation|review|research|documentation|design` y, cuando aplique, `--context-tokens` y `--max-output-tokens`. El panel muestra fuentes y antigüedad de cuotas. El router omite catálogos vencidos y cuotas agotadas verificadas. Si falta una cuota, la marca desconocida. Para lanzar Gemini CLI o Qwen Code declara cómo factura tu instalación. El panel los detecta aunque todavía falte ese dato. Los datos de fallos y verificaciones se leen de los últimos 200 registros portátiles del proyecto. Usa `feedback RUN_ID accepted|rejected` tras comprobar el informe. Los reportes terminados no cuentan como aciertos de calidad hasta tener veredicto.
+Usa `route` con `--kind implementation|review|research|documentation|design` y, cuando aplique, `--context-tokens` y `--max-output-tokens`. El panel muestra fuentes y antigüedad de cuotas. El router omite catálogos vencidos y cuotas agotadas verificadas. Si falta una cuota, la marca desconocida. Para lanzar Gemini CLI o Qwen Code declara cómo factura tu instalación. El panel los detecta aunque todavía falte ese dato. `timeoutMinutes` en la configuración fija cuánto puede durar una tarea, de 1 a 240 minutos; por defecto son 30. Los datos de fallos y verificaciones se leen de los últimos 200 registros portátiles del proyecto. Usa `feedback RUN_ID accepted|rejected` tras comprobar el informe. Los reportes terminados no cuentan como aciertos de calidad hasta tener veredicto.
 
 ```sh
 node orchestra.mjs delegate --cwd /ruta/al/proyecto --host codex \
@@ -73,7 +103,7 @@ Para observar las decisiones de Laya, agrega `"laya": {"mode":"shadow","url":"ht
 ## Validación local
 
 ```sh
-node --test runtime/portable.test.mjs
+node --test runtime/*.test.mjs
 claude plugin test .
 claude plugin validate .
 ```

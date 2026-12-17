@@ -290,19 +290,33 @@ const memoryFs = (on: Parameters<Parameters<typeof test>[1]>[1]) => {
   return files
 }
 
-const bootWith = async ($: Parameters<Parameters<typeof test>[1]>[0], on: Parameters<Parameters<typeof test>[1]>[1], catalog: unknown[]) => {
-  mock.clock(on, { now: Date.parse('2099-03-04T05:06:00Z') })
+type BridgeCall = { command: string; input: any }
+/** Answers `process.run` like runtime/bridge.mjs for a command `answer` knows, and as a failed process for the rest. */
+const bridgeRun = (answer: (command: string, input: any) => unknown, calls: BridgeCall[] = []) => (_$: unknown, e: any) => {
+  const at = e.argv.findIndex((part: string) => part.endsWith('/runtime/bridge.mjs'))
+  const input = at < 0 ? undefined : JSON.parse(e.init.stdin)
+  if (at >= 0) calls.push({ command: e.argv[at + 1], input })
+  const out = at < 0 ? undefined : answer(e.argv[at + 1], input)
+  return { value: { exitCode: out === undefined ? 1 : 0, stdout: out === undefined ? '' : JSON.stringify(out), stderr: '', isStdoutTruncated: false, isStderrTruncated: false } } as never
+}
+
+const bootWith = async ($: Parameters<Parameters<typeof test>[1]>[0], on: Parameters<Parameters<typeof test>[1]>[1], catalog: unknown[], answer: (command: string, input: any) => unknown = () => undefined, calls: BridgeCall[] = []) => {
+  const clock = mock.clock(on, { now: Date.parse('2099-03-04T05:06:00Z') })
   mock.store(on, { catalog })
-  on('process.run', () => ({ value: { exitCode: 1, stdout: '', stderr: '', isStdoutTruncated: false, isStderrTruncated: false } }) as never)
+  on('process.run', bridgeRun(answer, calls))
+  on('process.hookEnv', () => ({ value: { CLAUDE_PID: '4242' } }) as never)
   for (const name of ['agent.register', 'tool.register', 'command.register'] as const) on(name, () => ({ value: undefined }) as never)
   on('ui.open', () => ({ value: { isPlaced: true } }) as never)
   on('session.usage', () => ({ value: { rateLimits: [], context: { window: 200_000 } } }) as never)
   on('session.start', () => ({ cwd: '/p' }) as never)
+  return clock
 }
 
-test('an external agent leaves a Markdown report for its reader, the board file stays current, and another model reviews it', async ($, on) => {
+test('an external agent leaves a Markdown report for its reader, the other hosts see it, and another model reviews it', async ($, on) => {
   const files = memoryFs(on)
-  await bootWith($, on, [{ provider: 'codex', id: 'gpt-6.1-sol', name: 'Workhorse', window: 500_000, efforts: ['high'] }])
+  const calls: BridgeCall[] = []
+  await bootWith($, on, [{ provider: 'codex', id: 'gpt-6.1-sol', name: 'Workhorse', window: 500_000, efforts: ['high'] }], () => ({}), calls)
+  on('session.cwd', () => ({ value: '/p' }) as never)
   const reviews: string[] = []
   on('agent.spawn', (_$, e) => {
     const raw = e as never as Record<string, unknown>
@@ -323,7 +337,9 @@ test('an external agent leaves a Markdown report for its reader, the board file 
   await $.session.start({ source: 'startup', cwd: '/p' } as never)
 
   await $.tool.call({ tool: 'mcp__orchestra__delegate', provider: 'codex', label: 'api', task: 'Add fetchMenu', group: 'API', reportTo: 'UI', review: 'claude', files: ['/p/src/api.ts'] } as never)
-  expect(files.get('.orchestra/BOARD.md') ?? '').toContain('**api** (API, Codex')
+  const shared = calls.find(c => c.command === 'sync')?.input
+  expect(shared).toMatchObject({ cwd: '/p', pid: 4242, create: true })
+  expect(shared.snapshot.agents[0]).toMatchObject({ id: 'codex-1', label: 'api', group: 'API', provider: 'codex', isRunning: true })
   await new Promise(resolve => setTimeout(resolve, 60))
 
   const report = [...files.entries()].find(([path]) => path.startsWith('.orchestra/reports/'))
@@ -332,7 +348,10 @@ test('an external agent leaves a Markdown report for its reader, the board file 
   expect(report?.[1]).toContain('report for: UI · reviewed by: Claude')
   expect(report?.[1]).toContain('Added fetchMenu.')
   expect(files.get('.orchestra/.gitignore')).toBe('*\n')
-  expect(files.get('.orchestra/BOARD.md') ?? '').toContain('**api** → **UI**: menu API ready')
+  expect(calls.filter(c => c.command === 'note').map(c => c.input)).toContainEqual({ cwd: '/p', pid: 4242, from: 'api', to: 'UI', text: 'menu API ready' })
+  // The files it was given are on disk from before it starts until it ends.
+  expect(calls.find(c => c.command === 'claim')?.input).toMatchObject({ id: 'codex-1', label: 'api', files: ['/p/src/api.ts'] })
+  expect(calls.find(c => c.command === 'release')?.input).toMatchObject({ id: 'codex-1' })
 
   const board = await $.tool.call({ tool: 'mcp__orchestra__board', action: 'read' })
   expect(String(board.result)).toContain('api → UI: Report: .orchestra/reports/20990304-0506-codex-1.md')
@@ -930,4 +949,175 @@ test('codex /status, agy /usage and kimi /usage are read in a hidden terminal an
   const argon = await $.tool.call({ tool: 'mcp__orchestra__delegate', provider: 'agy', model: 'gemini-4-argon-low', task: 'x' } as never)
   expect(String(argon.result)).toContain('Gemini 4 Argon: Week limit used up')
   expect(String(argon.result)).toContain('Available: gemini-4-hydrogen-high, claude-opus-5-5-high')
+})
+
+// --- Claims, notes and accounts shared with the other hosts ---------------------------------------------
+
+const CODEX = { provider: 'codex', id: 'gpt-6.1-sol', name: 'Workhorse', window: 500_000, efforts: ['high'] }
+const edit = (file_path: string, agentId?: string) => ({ tool: 'Edit', file_path, ...(agentId ? { agentId } : {}) }) as never
+
+for (const file of ['/p/src/api.ts', 'src/api.ts', './src/../src/api.ts']) {
+  test(`the guard holds a delegated file given as ${file}`, async ($, on) => {
+    await bootWith($, on, [CODEX])
+    on('session.cwd', () => ({ value: '/p' }) as never)
+    on('tool.call', () => ({ result: 'ok' }))
+    let prompt = ''
+    on('process.spawn', async function* (_$, e) {
+      prompt = e.argv.join(' ')
+      await new Promise(() => {})
+      return { value: { code: 0, signal: null } } as never
+    })
+    await $.session.start({ source: 'startup', cwd: '/p' } as never)
+    await $.tool.call({ tool: 'mcp__orchestra__delegate', provider: 'codex', label: 'api', task: 'x', files: [file] } as never)
+    expect(prompt).toContain('Files you own: /p/src/api.ts.')
+    for (const path of ['/p/src/api.ts', 'src/api.ts']) {
+      expect(String((await $.tool.call(edit(path, 'a1'))).deny ?? '')).toContain('"api"')
+    }
+  })
+}
+
+test('a file another host holds is refused to subagents, the chat and delegate, naming its owner', async ($, on) => {
+  const calls: BridgeCall[] = []
+  const held = { path: '/p/src/api.ts', label: 'codex-api' }
+  let isHeld = true
+  const clock = await bootWith($, on, [CODEX], (command, input) =>
+    command === 'claim' ? (isHeld && input.files.includes(held.path) ? { conflict: held } : {}) : { claims: isHeld ? [held] : [], notes: [] }, calls)
+  on('session.cwd', () => ({ value: '/p' }) as never)
+  on('fs.list', () => ({ value: [{ name: 'a'.repeat(64), kind: 'file', size: 1, mtimeMs: 0, isLink: false }] }) as never)
+  on('tool.call', () => ({ result: 'ok' }))
+  await $.session.start({ source: 'startup', cwd: '/p' } as never)
+  const count = (command: string) => calls.filter(c => c.command === command).length
+
+  expect(String((await $.tool.call(edit('/p/src/api.ts', 'a1'))).deny ?? '')).toContain('codex-api')
+  expect(String((await $.tool.call(edit('/p/src/api.ts'))).deny ?? '')).toContain('codex-api')
+  const delegated = await $.tool.call({ tool: 'mcp__orchestra__delegate', provider: 'codex', label: 'api', task: 'x', files: ['src/api.ts'] } as never)
+  expect(String(delegated.result)).toContain('Not started: /p/src/api.ts is held by "codex-api"')
+  expect(String((await $.tool.call({ tool: 'mcp__orchestra__board', action: 'read' })).result)).toContain('/p/src/api.ts: codex-api (another host)')
+
+  // One process per file and agent, and one reading of the others' claims every 2 s.
+  const claimed = count('claim')
+  const read = count('claims')
+  for (let i = 0; i < 3; i++) {
+    expect((await $.tool.call(edit('/p/src/nav.ts', 'a1'))).deny).toBeUndefined()
+    expect((await $.tool.call(edit('/p/src/other.ts'))).deny).toBeUndefined()
+  }
+  expect(count('claim')).toBe(claimed + 1)
+  expect(count('claims')).toBe(read)
+
+  isHeld = false
+  await clock.advance(2_001)
+  expect((await $.tool.call(edit('/p/src/api.ts'))).deny).toBeUndefined()
+  expect((await $.tool.call(edit('/p/src/api.ts', 'a1'))).deny).toBeUndefined()
+})
+
+test('a bridge that fails never blocks an edit, and the guard inside the session still works', async ($, on) => {
+  const calls: BridgeCall[] = []
+  await bootWith($, on, [CODEX], () => undefined, calls)
+  on('session.cwd', () => ({ value: '/p' }) as never)
+  on('fs.list', () => ({ value: [{ name: 'a'.repeat(64), kind: 'file', size: 1, mtimeMs: 0, isLink: false }] }) as never)
+  let n = 0
+  on('agent.spawn', () => ({ model: 'claude-sonnet-5-5', agentId: `a${++n}` }))
+  on('tool.call', () => ({ result: 'ok' }))
+  await $.session.start({ source: 'startup', cwd: '/p' } as never)
+  for (const description of ['nav', 'footer']) await $.agent.spawn({ prompt: 'x', description, subagentType: 'orchestra:builder' })
+  expect((await $.tool.call(edit('/p/a.ts'))).deny).toBeUndefined()
+  expect((await $.tool.call(edit('/p/a.ts', 'a1'))).deny).toBeUndefined()
+  expect((await $.tool.call(edit('/p/b.ts', 'a1'))).deny).toBeUndefined()
+  expect(String((await $.tool.call(edit('/p/a.ts', 'a2'))).deny ?? '')).toContain('"nav"')
+  // After one failure the edits stop asking for a while.
+  expect(calls.filter(c => c.command === 'claim' || c.command === 'claims').length).toBe(1)
+  await $.tool.call({ tool: 'mcp__orchestra__board', action: 'post', text: 'still here' })
+  expect(String((await $.tool.call({ tool: 'mcp__orchestra__board', action: 'read' })).result)).toContain('still here')
+})
+
+test('notes of the other hosts reach the board once', async ($, on) => {
+  const note = { id: 'n1', from: 'codex', to: 'claude', text: 'api.ts is ready', at: 5 }
+  await bootWith($, on, [], command => (command === 'sync' ? { claims: [], notes: [note] } : {}))
+  on('session.cwd', () => ({ value: '/p' }) as never)
+  for (let i = 0; i < 2; i++) {
+    const board = String((await $.tool.call({ tool: 'mcp__orchestra__board', action: 'read' })).result)
+    expect(board.split('codex → claude: api.ts is ready').length).toBe(2)
+    expect(board).toContain('For you:\ncodex → claude')
+  }
+})
+
+test('an account given to delegate reaches the command, and its limit names the others without blocking the default one', async ($, on) => {
+  memoryFs(on)
+  const rows: Record<string, unknown> = {
+    default: { account: 'default', key: 'codex', env: {}, others: ['work'] },
+    work: { account: 'work', key: 'codex@work', env: { CODEX_HOME: '/homes/my work' }, others: ['default'] },
+  }
+  await bootWith($, on, [CODEX], (command, input) =>
+    command === 'accounts' ? { accounts: { codex: rows[input.accounts?.codex ?? 'default'] ?? { error: 'No codex account named nope. Available: default, work' } } } : { claims: [], notes: [] })
+  on('session.cwd', () => ({ value: '/p' }) as never)
+  const submitted: string[] = []
+  on('prompt.submit', (_$, e) => {
+    submitted.push(e.text)
+    return { text: e.text } as never
+  })
+  const runs: (readonly string[])[] = []
+  on('process.spawn', async function* (_$, e) {
+    runs.push(e.argv)
+    const isWork = e.argv.includes('CODEX_HOME=/homes/my work')
+    yield isWork
+      ? { stream: 'stderr' as const, text: "You've hit your usage limit. Try again in 3h 20m.\n" }
+      : { stream: 'stdout' as const, text: `${JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'Done.' } })}\n` }
+    return { value: { code: isWork ? 1 : 0, signal: null } } as never
+  })
+  await $.session.start({ source: 'startup', cwd: '/p' } as never)
+  const start = async (account?: string) => {
+    const started = await $.tool.call({ tool: 'mcp__orchestra__delegate', provider: 'codex', label: 'api', task: 'x', allowFallback: true, ...(account ? { account } : {}) } as never)
+    await new Promise(resolve => setTimeout(resolve, 60))
+    return String(started.result)
+  }
+  expect(await start('work')).toContain('account work')
+  expect(runs[0]!.slice(3, 6)).toEqual(['env', 'CODEX_HOME=/homes/my work', 'codex'])
+  expect(submitted.join('\n')).toContain('Other codex accounts: default')
+  // It did not move to the other account by itself.
+  expect(runs.length).toBe(1)
+  expect(await start('work')).toContain('codex is refusing this account right now')
+  expect(await start('nope')).toContain('Available: default, work')
+  expect(runs.length).toBe(1)
+  expect(await start()).toContain('Started Codex')
+  expect(runs[1]!.join(' ')).not.toContain('CODEX_HOME')
+})
+
+test('the default account asked for by name is used even when the accounts cannot be read', async ($, on) => {
+  memoryFs(on)
+  const work = { account: 'work', key: 'codex@work', env: { CODEX_HOME: '/homes/work' }, others: ['default'] }
+  let isBroken = false
+  await bootWith($, on, [CODEX], command => (isBroken ? undefined : command === 'accounts' ? { accounts: { codex: work } } : { claims: [], notes: [] }))
+  on('session.cwd', () => ({ value: '/p' }) as never)
+  const runs: string[] = []
+  on('process.spawn', async function* (_$, e) {
+    runs.push(e.argv.join(' '))
+    yield { stream: 'stdout' as const, text: `${JSON.stringify({ type: 'item.completed', item: { type: 'agent_message', text: 'Done.' } })}\n` }
+    return { value: { code: 0, signal: null } } as never
+  })
+  await $.session.start({ source: 'startup', cwd: '/p' } as never)
+  const start = async (account?: string) => {
+    await $.tool.call({ tool: 'mcp__orchestra__delegate', provider: 'codex', task: 'x', ...(account ? { account } : {}) } as never)
+    await new Promise(resolve => setTimeout(resolve, 60))
+  }
+  await start()
+  expect(runs[0]).toContain('CODEX_HOME=/homes/work')
+  isBroken = true
+  await start('default')
+  expect(runs.length).toBe(2)
+  expect(runs[1]).not.toContain('CODEX_HOME')
+})
+
+test('only Antigravity is told that it has no shell', async ($, on) => {
+  await bootWith($, on, [CODEX, { provider: 'agy', id: 'gemini-4-hydrogen-high', name: 'Hydrogen', window: 1_000_000, efforts: [] }])
+  on('session.cwd', () => ({ value: '/p' }) as never)
+  const prompts: string[] = []
+  on('process.spawn', async function* (_$, e) {
+    prompts.push(e.argv.join(' '))
+    await new Promise(() => {})
+    return { value: { code: 0, signal: null } } as never
+  })
+  await $.session.start({ source: 'startup', cwd: '/p' } as never)
+  for (const provider of ['agy', 'codex']) await $.tool.call({ tool: 'mcp__orchestra__delegate', provider, task: 'x' } as never)
+  expect(prompts[0]).toContain('Shell commands are not available')
+  expect(prompts[1]).not.toContain('Shell commands are not available')
 })

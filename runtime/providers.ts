@@ -327,10 +327,13 @@ export const readStreamLine = (provider: OrchestraProvider, line: string): Strea
   if (ev.event === 'init') return { model: ev.init?.model, ...(typeof ev.init?.conversation_id === 'string' ? { sessionId: ev.init.conversation_id } : {}) }
   if (ev.event === 'result') {
     const r = ev.result ?? {}
+    // Print mode cannot ask: agy denies the tool, ends the turn and still reports SUCCESS with no answer.
+    const tools = (Array.isArray(r.denied_actions) ? r.denied_actions : []).map((a: { display_name?: string; action?: string }) => a.display_name ?? a.action)
+    const denied = tools.length > 0 ? `Antigravity stopped: ${tools.join(', ')} needs a person's approval. Use file tools only, or allow it in Antigravity's settings` : ''
     return {
       finalText: String(r.response ?? ''),
       ...(typeof r.conversation_id === 'string' ? { sessionId: r.conversation_id } : {}),
-      ...(r.status && r.status !== 'SUCCESS' ? { error: String(r.error || r.status) } : {}),
+      ...(r.status && r.status !== 'SUCCESS' ? { error: String(r.error || r.status) } : denied && !r.response ? { error: denied } : {}),
     }
   }
   if (ev.event === 'error') return { error: String(ev.error?.message ?? ev.message ?? 'failed') }

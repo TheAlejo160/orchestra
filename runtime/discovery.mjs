@@ -4,6 +4,7 @@ import { access, readFile, stat } from 'node:fs/promises'
 import { constants } from 'node:fs'
 import { delimiter, isAbsolute, join } from 'node:path'
 import { homedir } from 'node:os'
+import { DEFAULT_ACCOUNT, accountEnv, accountKey, accountsOf } from './accounts.mjs'
 import { PROVIDER_NAMES, PROVIDER_ORDER, autoModel, parseCodexModels, parseAgyModels, parseOpencodeModels,
   parseJunieModels, parseKimiModels, parseCopilotQuota, parseCodexLimits, parseCodexStatus,
   parseAgyUsage, parseKimiUsage, PTY_USAGE } from './providers.ts'
@@ -53,7 +54,7 @@ const definitions = {
   opencode: { args: ['models'], parse: parseOpencodeModels },
   junie: { args: ['list-models'], parse: parseJunieModels },
   copilot: { args: ['--version'], parse: () => [autoModel('copilot')] },
-  kimi: { args: ['--version'], parse: async () => parseKimiModels(await readFile(join(homedir(), '.kimi-code/config.toml'), 'utf8')) },
+  kimi: { args: ['--version'], parse: async (_, env) => parseKimiModels(await readFile(join(env.KIMI_CODE_HOME || join(homedir(), '.kimi-code'), 'config.toml'), 'utf8')) },
   qwen: { args: ['--help'], parse: text => autoIfHeadless('qwen', text) },
   gemini: { args: ['--help'], parse: text => autoIfHeadless('gemini', text) },
 }
@@ -62,13 +63,15 @@ function autoIfHeadless(provider, help) {
   return ['--prompt', '--approval-mode', 'stream-json'].every(flag => help.includes(flag)) ? [autoModel(provider)] : []
 }
 
+/** One row per provider and account; the CLI's own sign-in comes first. */
 export async function discover(config = {}, cwd = homedir()) {
-  return Promise.all(PROVIDER_ORDER.map(async id => {
+  return Promise.all(PROVIDER_ORDER.flatMap(id => accountsOf(config, id).map(async ({ name: account, plan }) => {
     const path = await executable(config.executables?.[id] ?? id)
-    const base = { id, name: PROVIDER_NAMES[id], path, models: [] }
+    const env = accountEnv(config, id, account)
+    const base = { id, key: accountKey(id, account), account, ...(plan ? { plan } : {}), name: PROVIDER_NAMES[id], path, models: [] }
     if (!path) return { ...base, status: 'missing' }
     const argv = [path, ...definitions[id].args]
-    const result = await capture(argv, { cwd })
+    const result = await capture(argv, { cwd, env })
     if (!result.ok) {
       const failure = result.status || (/library not loaded/i.test(result.stderr) ? 'missing shared library'
         : /not logged|sign in|unauthori[sz]ed|authenticate/i.test(result.stderr + result.stdout) || id === 'claude' ? 'sign-in required'
@@ -78,35 +81,38 @@ export async function discover(config = {}, cwd = homedir()) {
     const now = Date.now()
     let models = []
     try {
-      models = (await definitions[id].parse(result.stdout)).map(m => ({ ...m, source: [id, ...argv.slice(1)].join(' '), verifiedAt: now }))
+      models = (await definitions[id].parse(result.stdout, env)).map(m => ({ ...m, ...(account === DEFAULT_ACCOUNT ? {} : { account }), source: [id, ...argv.slice(1)].join(' '), verifiedAt: now }))
     } catch {}
     if (id === 'codex') {
-      const auth = await capture([path, 'login', 'status'], { cwd })
+      const auth = await capture([path, 'login', 'status'], { cwd, env })
       if (!auth.ok) return { ...base, status: 'unavailable', detail: 'sign-in not confirmed' }
       if (/API key/i.test(auth.stdout + auth.stderr)) return { ...base, status: 'catalog', detail: 'API key billing', models, billing: 'metered' }
     }
     if (id === 'claude' && /"authMethod"\s*:\s*"[^"]*api/i.test(result.stdout)) return { ...base, status: 'catalog', detail: 'API key billing', models, billing: 'metered' }
     return { ...base, models, status: models.length ? 'catalog' : 'installed', detail: models.length ? 'execution depends on account access' : 'no model catalog confirmed' }
-  }))
+  })))
 }
 
-export async function quotaSnapshot(providers) {
+/** Usage by account key (`codex`, `codex@work`). */
+export async function quotaSnapshot(providers, config = {}) {
+  const envOf = provider => accountEnv(config, provider.id, provider.account)
   const python = await executable('python3')
   const screen = async (provider, command, parse, extra = []) => {
     if (!provider.path || !python || provider.status !== 'catalog') return
     const result = await capture([python, '-I', '-', '12', command, '8', provider.path, ...extra],
-      { cwd: homedir(), timeout: 25_000, stdin: PTY_USAGE })
+      { cwd: homedir(), timeout: 25_000, stdin: PTY_USAGE, env: envOf(provider) })
     return result.ok ? parse(result.stdout, Date.now()) : undefined
   }
   const copilot = async provider => {
-    if (!provider.path) return
+    // gh reports its own signed-in user, which is not the one of an added account.
+    if (!provider.path || (provider.account ?? DEFAULT_ACCOUNT) !== DEFAULT_ACCOUNT) return
     const gh = await executable('gh')
     const result = gh && await capture([gh, 'api', '/copilot_internal/user'], { cwd: homedir() })
     return result?.ok ? parseCopilotQuota(result.stdout, Date.now()) : undefined
   }
   const codex = async provider => {
     if (provider.status !== 'catalog' || provider.billing === 'metered') return
-    const limits = await codexRateLimits(provider.path)
+    const limits = await codexRateLimits(provider.path, envOf(provider))
     if (limits) {
       const q = parseCodexLimits(JSON.stringify({ rate_limits: {
         primary: codexWindow(limits.primary), secondary: codexWindow(limits.secondary),
@@ -123,15 +129,15 @@ export async function quotaSnapshot(providers) {
     copilot,
   }
   const rows = await Promise.all(providers.map(async provider => {
-    try { return [provider.id, await readers[provider.id]?.(provider)] }
-    catch { return [provider.id, undefined] }
+    try { return [provider.key ?? provider.id, await readers[provider.id]?.(provider)] }
+    catch { return [provider.key ?? provider.id, undefined] }
   }))
   return Object.fromEntries(rows.filter(([, usage]) => usage))
 }
 
-function codexRateLimits(path) {
+function codexRateLimits(path, env) {
   return new Promise(resolve => {
-    const child = spawn(path, ['app-server'], { cwd: homedir(), stdio: 'pipe' })
+    const child = spawn(path, ['app-server'], { cwd: homedir(), stdio: 'pipe', env })
     const lines = createInterface({ input: child.stdout, crlfDelay: Infinity })
     const timer = setTimeout(() => finish(), 8000)
     let done = false
