@@ -47,9 +47,9 @@ If two hosts work in the same folder (for example Claude Code and Codex), they s
    - how hard it is
    - how much context it needs
    - whether it needs the chat's own tools
-   - cost: free models first, then other plans' quotas, then your Claude limits last
+   - the quota each plan has left: an idle Codex or Gemini goes first, a plan that is running low gets less, and free models take over when the plans fall below half. Quota you don't use before its reset is lost, so the idea is to use all your plans evenly
 
-   If you name a model or an effort, that one is used, as long as the CLI offers it. The `route` action recommends a model without launching anything, and a small task stays in the host you are using.
+   If you name a model or an effort, that one is used, as long as the CLI offers it. The `route` action recommends a model without launching anything, and a small task stays in the host you are using, unless its own plan is almost used up.
 2. **External agents in the background.** `delegate` runs Codex, AGY, OpenCode, Copilot, Kimi, Junie, Gemini CLI or Qwen Code on a self-contained task. It claims the files the agent will edit and follows its activity live. When the agent finishes, its report goes to `.orchestra/reports/`. A *different* model can review the work.
 3. **Coordination.** The agents share:
    - a board (the `board` tool, and `.orchestra/BOARD.md` for agents that read files), where they write to each other or to a whole group
@@ -249,9 +249,9 @@ Si dos hosts trabajan en la misma carpeta (por ejemplo Claude Code y Codex), ven
    - la dificultad
    - el contexto que necesita
    - si hacen falta las herramientas del chat
-   - el coste: lo gratis primero, luego las cuotas de otros planes y al final tus límites de Claude
+   - la cuota que le queda a cada plan: un Codex o Gemini libre va primero, un plan que se está acabando recibe menos, y los modelos gratis entran cuando los planes bajan de la mitad. La cuota que no usas antes de su reinicio se pierde, así que la idea es gastar todos tus planes de forma pareja
 
-   Si tú nombras un modelo o un esfuerzo, se usa ese, siempre que la CLI lo ofrezca. La acción `route` recomienda un modelo sin lanzar nada, y una tarea pequeña se queda en el host que estás usando.
+   Si tú nombras un modelo o un esfuerzo, se usa ese, siempre que la CLI lo ofrezca. La acción `route` recomienda un modelo sin lanzar nada, y una tarea pequeña se queda en el host que estás usando, salvo que a su plan casi no le quede cuota.
 2. **Agentes externos en segundo plano.** `delegate` lanza Codex, AGY, OpenCode, Copilot, Kimi, Junie, Gemini CLI o Qwen Code con una tarea autocontenida, reserva los archivos que va a editar y sigue su actividad en vivo. Al terminar, el agente deja un informe en `.orchestra/reports/`. Un modelo *distinto* puede revisar su trabajo.
 3. **Coordinación.** Los agentes comparten:
    - un tablero (la herramienta `board`, y `.orchestra/BOARD.md` para los agentes que leen archivos), donde se escriben entre sí o a un grupo

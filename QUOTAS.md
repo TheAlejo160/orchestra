@@ -21,6 +21,13 @@ Cuándo se lee: al empezar la sesión, cada 15 min, al terminar cada agente exte
 
 El prompt de enrutado lista "Usage now" por CLI y grupo, y los modelos bloqueados con su reinicio si falta menos de 24 h.
 
+## Cómo reparte según la cuota
+
+Junto con el tipo de tarea, la dificultad y tu perfil, el router puntúa cada modelo según el margen que le queda a su plan, mirando su ventana más justa (5 h, semanal o mensual), y le da un poco más de margen si esa ventana está cerca de reiniciarse. Usa tres niveles: holgado (`plenty`, 60 % o más), medio (`some`, de 25 % a 59 %) y ajustado (`tight`, menos de 25 %).
+
+Solo cuentan las lecturas de hasta 6 horas atrás. Un plan con margen por encima del 50 % suma puntos y uno por debajo los pierde, así un Codex o Gemini con poco uso pasa delante de un modelo gratis y de Claude, mientras los modelos gratis ganan cuando los planes van justos. Como la cuota que sobra al reinicio se pierde, la meta es usar cada plan de forma pareja.
+
+Cada agente que ya está corriendo en un proveedor le resta puntos, para que las partes en paralelo se repartan. En el mod de Claude Code también cuentan los límites propios de 5 h y semanal de Claude, y las tareas pequeñas se quedan en el chat salvo cuando su propio plan está ajustado. Llamar a `delegate` con `start` y sin `provider` deja elegir a orchestra según encaje, dificultad y cuota restante, aunque si pides un proveedor siempre manda tu elección (para pedir un modelo, indica también su proveedor).
 
 ## Panel portátil
 

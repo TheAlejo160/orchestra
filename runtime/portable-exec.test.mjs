@@ -77,6 +77,38 @@ const CODEX_OK = `console.log(JSON.stringify({type:'item.completed', item:{type:
 const CLAUDE_OK = `console.log(JSON.stringify({type:'result', result:'CONTINUED'}))`
 const CODEX_LIMIT = `console.log(JSON.stringify({type:'turn.failed', error:{message:'Usage limit reached. Retry in 2 hours.'}}))`
 
+test('route counts live runs across accounts and ignores finished or interrupted runs', async t => {
+  const work = await makeFixture(t, '')
+  const runtime = fixtureRuntime(t, work)
+  runtime.doctor = async () => ['codex', 'agy'].map(id => ({
+    id, key: id, account: 'default', models: [{ provider: id, id: 'alpha', window: 100_000, efforts: ['medium'] }],
+  }))
+  const ws = await workspace(work.dir, true)
+  const selected = async () => (await runtime.route({ tier: 'medium' })).selected.model.provider
+  const first = await selected()
+  const other = first === 'codex' ? 'agy' : 'codex'
+  const run = { id: runId(), provider: first, account: 'another', model: 'alpha', tier: 'medium', pid: process.pid, status: 'running' }
+  await ws.save('runs', run.id, run)
+  assert.equal(await selected(), other)
+  await ws.save('runs', run.id, { ...run, status: 'queued' })
+  assert.equal(await selected(), other)
+  await ws.save('runs', run.id, { ...run, status: 'done' })
+  assert.equal(await selected(), first)
+  await ws.save('runs', run.id, { ...run, pid: 0 })
+  assert.equal(await selected(), first)
+})
+
+test('plain route uses saved quota readings up to six hours old', async t => {
+  const work = await makeFixture(t, '')
+  const runtime = fixtureRuntime(t, work)
+  const quota = at => ({ at, source: 'fixture', windows: [{ kind: 'five_hour', percentUsed: 35 }] })
+  const file = join(work.stateDir, 'quotas.json')
+  await writeFile(file, JSON.stringify({ codex: quota(Date.now() - 5 * 3_600_000) }))
+  assert.equal((await runtime.route({ provider: 'codex' })).selected.quotaUsed, 35)
+  await writeFile(file, JSON.stringify({ codex: quota(Date.now() - 7 * 3_600_000) }))
+  assert.equal((await runtime.route({ provider: 'codex' })).selected.quotaUsed, undefined)
+})
+
 test('#8 loadConfig returns {} on ENOENT for explicit path and ORCHESTRA_CONFIG, throws on bad JSON', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'orchestra-cfg-test-'))
   t.after(() => rm(dir, { recursive: true, force: true }))

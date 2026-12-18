@@ -367,7 +367,7 @@ test('an external agent leaves a Markdown report for its reader, the other hosts
 
 test('an agent that ends without any report is marked failed and still leaves a report file with its activity', async ($, on) => {
   const files = memoryFs(on)
-  await bootWith($, on, [{ provider: 'agy', id: 'gemini-3.8-flash-high', name: 'Gemini', window: 1_000_000, efforts: [] }])
+  await bootWith($, on, [{ provider: 'agy', id: 'gemini-4-hydrogen-high', name: 'Gemini', window: 1_000_000, efforts: [] }])
   on('prompt.submit', (_$, e) => ({ text: e.text }) as never)
   on('process.spawn', async function* () {
     const step = { state: 'ACTIVE', tool_name: 'run_command', tool_info: { parameters: {} } }
@@ -519,7 +519,7 @@ test('a model out of credits is left out alone, not its whole CLI, and a sign-in
   expect(String(kimi.result)).toContain('kimi is refusing this account right now')
   // Routing never recommends Flash: out of every tier, and named as ruled out.
   const routing = ((await $.prompt.compose({ model: 'claude-opus-5-5', promptModel: 'claude-opus-5-5', surfaces: ['terminal'], tools: [], outputStyle: null, traits: [], sections: [] } as never)) as { sections: { id: string; text: string }[] }).sections.find(x => x.id === 'orchestra:routing')?.text ?? ''
-  const tiers = routing.slice(routing.indexOf('Tiers (provider:model):'), routing.indexOf('Cost:'))
+  const tiers = routing.slice(routing.indexOf('Tiers (provider:model):')).split('\n\n')[0]
   expect(tiers).not.toContain('flash')
   expect(tiers).toContain('agy:gemini-4-hydrogen-high')
   expect(routing).toContain('The person ruled out, never pick: gemini-3.8-flash-high')
@@ -701,18 +701,55 @@ test('a note reaches the running Claude agents it names, and Haiku writes an age
   expect(board).toContain('nav → you: status: nav editing src/nav.tsx, not blocked')
 })
 
-test('the routing prompt keeps its text while usage moves inside a step of 10', async ($, on) => {
-  mock.clock(on, { now: 0 })
-  mock.store(on)
+test('quota room guides automatic delegation and the routing prompt keeps its text within a step of 10', async ($, on) => {
+  memoryFs(on)
+  mock.clock(on, { now: new Date(2099, 2, 4, 5, 6).getTime() })
+  mock.store(on, { catalog: [
+    { provider: 'codex', id: 'gpt-6.1-terra', name: 'Terra', window: 500_000, efforts: ['medium'] },
+    { provider: 'opencode', id: 'opencode/deepseek-v4.1-flash-free', name: 'DeepSeek', window: 500_000, efforts: [] },
+  ] })
+  on('process.run', (_$, e) => {
+    const stdout = e.argv.includes('/status') ? '5h limit: [ ] 91% left (resets 10:06 AM)' : ''
+    return { value: { exitCode: stdout ? 0 : 1, stdout, stderr: '', isStdoutTruncated: false, isStderrTruncated: false } } as never
+  })
+  for (const name of ['agent.register', 'tool.register', 'command.register'] as const) on(name, () => ({ value: undefined }) as never)
+  on('ui.open', () => ({ value: { isPlaced: true } }) as never)
+  on('session.usage', () => ({ value: { rateLimits: [], context: { window: 200_000 } } }) as never)
+  on('session.start', () => ({ cwd: '/p' }) as never)
   const compose = async () =>
     ((await $.prompt.compose({ model: 'claude-opus-5-5', promptModel: 'claude-opus-5-5', surfaces: ['terminal'], tools: [], outputStyle: null, traits: [], sections: [] } as never)) as { sections: { id: string; text: string }[] }).sections.find(s => s.id === 'orchestra:routing')?.text ?? ''
   on('prompt.compose', () => ({ sections: [] }) as never)
   on('session.measure', (_$, e) => ({ changed: e.changed }))
-  await $.session.measure({ changed: ['rateLimits'], rateLimits: [{ kind: 'five_hour', percentUsed: 41 }] } as never)
+  let argv: readonly string[] = []
+  on('process.spawn', async function* (_$, e) {
+    argv = e.argv
+    await new Promise(() => {})
+    return { value: { code: 0, signal: null } } as never
+  })
+  await $.session.start({ source: 'startup', cwd: '/p' } as never)
+  await new Promise(resolve => setTimeout(resolve, 20))
+  const measure = (percentUsed: number) => $.session.measure({ changed: ['rateLimits'], rateLimits: [
+    { kind: 'five_hour', percentUsed }, { kind: 'seven_day_sonnet', percentUsed: 100 },
+  ] } as never)
+  await measure(51)
   const first = await compose()
-  await $.session.measure({ changed: ['rateLimits'], rateLimits: [{ kind: 'five_hour', percentUsed: 48 }] } as never)
+  await measure(58)
   expect(await compose()).toBe(first)
-  expect(first).toContain('- claude: 5h 40%+ used')
+  expect(first).toContain('- claude: 5h 50%+ used')
+  expect(first).toContain('Room now: plenty: codex; some: claude. No quota: opencode free models.')
+  const start = { tool: 'mcp__orchestra__delegate', task: 'Fix it', label: 'fix', kind: 'implementation' }
+  const small = await $.tool.call({ ...start, tier: 'small' } as never)
+  expect(String(small.result)).toContain('do this small task in this chat or name a provider')
+  expect(argv).toEqual([])
+  const started = await $.tool.call({ ...start, tier: 'medium' } as never)
+  expect(String(started.result)).toContain('Started Codex agent "fix"')
+  expect(argv.join(' ')).toContain('gpt-6.1-terra')
+  // Three more at once: each counts the ones before it, so Codex gives way to the free models after three.
+  const more = await Promise.all(['b', 'c', 'd'].map(label => $.tool.call({ ...start, label, tier: 'medium' } as never)))
+  expect(more.map(r => /Started (\w+)/.exec(String(r.result))?.[1])).toEqual(['Codex', 'Codex', 'OpenCode'])
+  await measure(85)
+  const tight = await $.tool.call({ ...start, action: 'route', tier: 'small' } as never)
+  expect(JSON.parse(String(tight.result)).action).toBe('delegate')
 })
 
 test('a file two agents work on shows who edits which function and who audits it', async ($, on) => {
@@ -1107,7 +1144,7 @@ test('the default account asked for by name is used even when the accounts canno
   expect(runs[1]).not.toContain('CODEX_HOME')
 })
 
-test('only Antigravity is told that it has no shell', async ($, on) => {
+test('only Antigravity is told about its headless restrictions and pending checks', async ($, on) => {
   await bootWith($, on, [CODEX, { provider: 'agy', id: 'gemini-4-hydrogen-high', name: 'Hydrogen', window: 1_000_000, efforts: [] }])
   on('session.cwd', () => ({ value: '/p' }) as never)
   const prompts: string[] = []
@@ -1118,6 +1155,14 @@ test('only Antigravity is told that it has no shell', async ($, on) => {
   })
   await $.session.start({ source: 'startup', cwd: '/p' } as never)
   for (const provider of ['agy', 'codex']) await $.tool.call({ tool: 'mcp__orchestra__delegate', provider, task: 'x' } as never)
-  expect(prompts[0]).toContain('Shell commands are not available')
-  expect(prompts[1]).not.toContain('Shell commands are not available')
+  expect(prompts[0]).toContain('You run headless. Use file tools to read and edit only inside the project folder. Shell commands and paths outside the project require approval nobody can give and end the run. Leave checks to whoever called you and list pending checks in your report.')
+  expect(prompts[1]).not.toContain('You run headless.')
+})
+
+test('a Gemini model the person ruled out is never picked by itself', async ($, on) => {
+  await bootWith($, on, [{ provider: 'agy', id: 'gemini-3.8-flash-high', name: 'Flash', window: 1_000_000, efforts: [] }])
+  on('session.cwd', () => ({ value: '/p' }) as never)
+  await $.session.start({ source: 'startup', cwd: '/p' } as never)
+  const picked = await $.tool.call({ tool: 'mcp__orchestra__delegate', provider: 'agy', task: 'x' } as never)
+  expect(String(picked.result)).toContain('no eligible model for agy')
 })

@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.19.0
+
+### Added
+
+- Quota-balanced routing: besides the kind of work, its difficulty and your profile, each model is scored by the room its plan has left in its tightest window (5h, week or month): plenty (60% or more), some (25 to 59%) or tight (under 25%). A plan with plenty gains points and one below 50% loses them, so an idle Codex or Gemini goes ahead of a free model and of Claude. Quota left at its reset is lost, so plans are used evenly, and a free model wins when the plans run low.
+- The newest version of each model line goes ahead of older ones that are still listed.
+- Running agents cost their provider points, so parallel parts spread over several providers.
+- `delegate` without `provider` lets Orchestra choose. A provider you name always wins; to name a model, name its provider too.
+
+### Changed
+
+- In the Claude Code mod, Claude's own 5h and weekly limits count in routing. Small tasks stay in the chat, except when its own plan is tight.
+
+### Fixed
+
+- Most Gemini models were classed as small because `mini` matched inside "gemini", so they rarely got medium work.
+- Codex readings from its session log count up to 6 hours old instead of 30 minutes.
+
 ## 0.18.0
 
 ### Added

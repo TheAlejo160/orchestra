@@ -4,7 +4,7 @@ import {
   autoModel, parseCodexModels, parseAgyModels, parseOpencodeModels, parseKimiModels, parseJunieModels,
   CODEX_LIMITS, parseCodexLimits, parseCopilotQuota, PTY_USAGE, parseCodexStatus, parseAgyUsage, parseKimiUsage, type StreamFact,
 } from '../runtime/providers'
-import { chooseRoute, effortInName, newestPerLine, KINDS, TIERS, type RouteRequest } from '../runtime/router'
+import { chooseRoute, effortInName, freshQuota, newestPerLine, roomLevel, roomOf, KINDS, TIERS, type RouteRequest } from '../runtime/router'
 import {
   REFUSAL_RE, ACCOUNT_WIDE_RE, kindOfRefusal, refusalKeys, resetIn, type BlockKind,
   oneLine, fileName, shortModel as short, kTokens, slug, clockAt, until, resetLabel, symbolOf, RELAY_RULES, MUST_KEEP_RE,
@@ -91,7 +91,7 @@ Be a precise specialist. Match the user's language, expertise, goals, and prefer
 - Stay accurate: don't invent APIs, CLI behavior, facts, or sources. Verify relevant changes and state material uncertainty or unverified scope.
 - For software, preserve the project's architecture and clean-code conventions, choose data structures for the task, and test behavior. Use OOP and abstractions when they improve the design; prefer simpler functions when they fit better.
 - For other domains, use methods, evidence, units, and language suited to the field and audience; don't invent claims or force software practices onto non-software work.
-- Delegate only bounded independent or specialized work, with concise briefs and the lowest-cost capable model. Use a different model for consequential review.
+- Delegate only bounded independent or specialized work, with concise briefs and a capable model on a plan with quota to spare. Use a different model for consequential review.
 - End with the outcome and only material verification gaps or risks.
 Before splitting work across agents, load the orchestra:skill skill: it is the long form of these rules.
 The person turns this off with /orchestra lean off.`
@@ -147,9 +147,9 @@ const DEEPSEEK_HINT = 'the free DeepSeek model (opencode/deepseek-…-free, the 
 
 const ROLE_OF: Record<OrchestraProvider, string> = {
   claude: 'complex work: architecture, hard logic, cross-cutting changes, final integration. It spends this chat\'s 5-hour and weekly limits, so keep it for what needs it',
-  codex: 'implementation: features, refactors, tests and fixes from a clear spec',
-  agy: 'reading and quick answers: repo surveys, long logs and docs (1M context), lookups, small edits; and Claude Opus/Sonnet and GPT-OSS on the Antigravity quota, the first place to run a Claude model',
-  opencode: `plans and simple to medium integrations, drafts, boilerplate, first review passes; its models are free, so send volume here. Use ${DEEPSEEK_HINT} unless the task needs another`,
+  codex: 'implementation, hard logic, debugging, code review, refactors and tests',
+  agy: 'repo surveys, long logs and docs (1M context), lookups and edits. Gemini Neon and Carbon also handle plans, design decisions, reviews and medium to complex implementation. Claude Opus/Sonnet and GPT-OSS use Antigravity quota',
+  opencode: `plans and simple to medium integrations, drafts, boilerplate, first review passes; its models are free, so send volume here when the plans run low. Use ${DEEPSEEK_HINT} unless the task needs another`,
   copilot: 'light tasks that need good logic: a tricky function, a focused bug, a second opinion. Copilot always runs on auto: Copilot picks the model, so never name one or an effort. Every task spends premium requests, so send it short tasks, never volume',
   kimi: 'light tasks and K3 for complex long-context work; access depends on the plan',
   junie: 'light, fast write tasks on junie-lite: small edits and focused fixes (no read-only mode); other listed models need a paid JetBrains plan, and a Lite-only refusal leaves only junie-lite',
@@ -160,7 +160,7 @@ const ROLE_OF: Record<OrchestraProvider, string> = {
 // The tiers a model is fit for, by its id; one model can serve two.
 const TIER_MATCH: Record<Tier, RegExp> = {
   // Codex lists only its newest generation (newestPerLine), so the line name alone picks the tier.
-  complex: /opus|fable|gpt-[\d.]+-(astra|sol)$|gemini-4|argon|(^|[/-])k3$/,
+  complex: /opus|fable|mythos|gpt-[\d.]+-(astra|sol)$|gemini-4|argon|(^|[/-])k3$/,
   medium: /sonnet|gpt-[\d.]+-(sol|terra)$|gemini-4-hydrogen-(high|medium)$|deepseek|big-pickle|nemotron-3-ultra|glm|kimi-for-coding$|k3-256k|^auto$/,
   small: /haiku|gemini-4-hydrogen-low$|gpt-[\d.]+-luna$|deepseek|lightning|beam|mimo|minimax|flint|super-vl|nano/,
 }
@@ -207,30 +207,29 @@ const modelList = (all: OrchestraModel[], provider: OrchestraExternal, now = 0) 
 }
 
 const routing = (all: OrchestraModel[], usage: string[], now: number) => `# Orchestra
-The person installed the orchestra mod and wants work split across models by role and difficulty, to save tokens and limits. Delegate when an independent part benefits from another model or from parallel work. Give each writing agent disjoint files, then integrate and verify its work. Keep small tasks in this chat.
+Unused subscription quota expires at reset. Use every plan evenly by giving independent parts to providers with room. Keep the plan, briefs, hard decisions and final integration in this chat.
 
-How to pick: the kind of work picks the provider, its difficulty picks the tier, and inside the tier take the cheapest model that is good enough. Model listings are discovery; account access can still be refused. Use delegate action "route" with a tier for a deterministic recommendation.
+Use delegate action "route" with a kind and tier for a recommendation. Omit provider on "start" to let Orchestra pick by fit and quota left. Antigravity cannot run commands or read outside the project, so send parts that must run tests to Codex.
 
 What each provider is usually good for (a starting point for your judgment, not a rule):
 ${PROVIDER_ORDER.map(p => `- ${p}: ${ROLE_OF[p]}`).join('\n')}
 
-Usage now (the orchestra pane shows it; prefer a provider with room, a model near its limit only for short tasks):
+Usage now (also in the Orchestra pane):
 ${usage.join('\n')}
 
 Tiers (provider:model):
 ${(['complex', 'medium', 'small'] as const).map(t => tierLine(all, t)).join('\n')}
 
-Cost: Only OpenCode IDs marked free should be assumed free; Copilot spends premium requests; Codex, agy and Kimi spend their own plans; Claude spends this chat's limits.
-Claude models, cheapest source first: agy:claude-opus-5-5-* and agy:claude-sonnet-5-5-* run on the Antigravity quota, so a self-contained task that needs Opus or Sonnet goes there first; use a Claude Code subagent (orchestra:*) when agy refuses it (its quota ran out, and the mod then marks it), or when the work needs this chat's own tools, skills or context. Push volume to free and other plans, keep the plan, the hard decisions and the final integration here, and use a second provider for consequential reviews when it adds confidence.
+Only OpenCode IDs marked free should be assumed free. A Claude subagent (Agent tool) spends the same limits as this chat. Use one when a part needs this chat's tools, skills or context, or no external model with room can do it. For self-contained work needing Claude, try Antigravity's Claude models first while their group has plenty or some room.
 
 Claude subagents (Agent tool). Every Agent call sets \`model\` (an alias above; each runs the newest of its line) and \`effort\` to fit the part, overriding the role's default:
 ${ROLES.map(r => `- orchestra:${r.name} (default ${r.model}, effort ${r.effort}): ${r.description}`).join('\n')}
 - Effort low|medium|high|xhigh|max: low/medium for mechanical work, high for most real work, xhigh/max only for the hardest reasoning.
 - codex:codex-rescue (OpenAI Codex), when listed: a large self-contained implementation or a second debugging opinion.
 
-External CLI agents (mcp__orchestra__delegate): they run in the background, show in the orchestra pane, claim the files you give them, read the live board in .orchestra/BOARD.md, and leave a report in .orchestra/reports/ that comes back to you as a message. Set reportTo to whoever acts on the report and review to a different provider than the author. Models on this machine:
+External CLI agents (mcp__orchestra__delegate) see none of this chat. Give them a direct brief with the goal, files, constraints and what counts as done so Codex or Gemini can handle demanding work independently. They run in the background, claim their files, read .orchestra/BOARD.md and report back from .orchestra/reports/. Set reportTo to whoever acts on the report and review to a different provider than the author. Models on this machine:
 - codex: ${modelList([...newestPerLine(all.filter(m => m.provider === 'codex' && m.blocked === undefined)), ...newestPerLine(all.filter(m => m.provider === 'codex' && m.blocked !== undefined))], 'codex', now)}. The catalog summary shows the latest model per line. An exact advertised ID is allowed. Effort medium or high by default, ultra only for the hardest work; fast: true doubles speed at higher usage.
-- agy: ${modelList(all, 'agy', now)}. Gemini 4 Hydrogen low for small tasks. Neon, Argon and Carbon where available for higher tiers, Claude Opus/Sonnet here before a Claude Code subagent, GPT-OSS for cheap drafts; the id carries its effort.
+- agy: ${modelList(all, 'agy', now)}. Gemini 4 Hydrogen low for small tasks. Neon, Argon and Carbon where available for higher tiers. GPT-OSS for cheap drafts. The id carries its effort.
 - opencode (pass the full id): ${modelList(all, 'opencode', now)}. Default and first pick: the DeepSeek free model. flint is slow.
 - copilot: always auto (Copilot picks the model from what the plan allows); do not pass model or effort.
 - kimi: ${modelList(all, 'kimi', now)}.
@@ -241,9 +240,9 @@ External CLI agents (mcp__orchestra__delegate): they run in the background, show
 
 Choosing models (judge each part; there is no fixed recipe):
 - If the person names models, providers or an effort for the work, use exactly those, for exactly the parts they named; judge only the rest.
-- Otherwise pick per part, from the tiers above only, the model whose strengths fit that part best: what kind of work it is (plan, design, architecture, implementation, scaffolding, research, assets, review, audit, text), how hard it is, how much context it must hold (the biggest windows for large codebases and long logs), whether it needs this chat's own tools, skills or context (then a Claude subagent), and what it costs (free models and other plans before this chat's limits, a provider's own quota before Claude Code's). The descriptions next to each model id are the CLIs' own; read them.
+- Send parts first to providers with plenty of room. Spread independent parts across those providers when working in parallel. Give providers with some room the parts that best fit their strengths, and use a tight provider only for work nobody else can do. Match the tier and context window to the part.
 - Set the effort to the part, not the model: low for mechanical work, medium for routine, high for real design and logic, xhigh or max only for the hardest reasoning.
-- Mix providers when it helps: one plans, others build disjoint pieces in parallel, a different model reviews or audits. Use as few agents as the request needs; a small task is still yours to do alone.
+- Use as few agents as the request needs. Keep small tasks in this chat unless Claude is tight. When Claude is tight, tell the person once that the work can go on in Codex or agy: "sigue lo que tenía en Claude" there picks it up with handoff.
 - Say in one line, when you launch them, which model does which part and why, so the person can redirect.
 
 Groups:
@@ -253,7 +252,7 @@ Groups:
 Working together:
 - Give every agent its own files and say which; edits are claimed per agent and a conflicting edit is refused naming the owner. Agents coordinate through mcp__orchestra__board, which you can read too.
 - Plan with one agent (or yourself), build in parallel with others, then have a different model review: orchestra:reviewer, or delegate the review to codex or agy, so the author is not the only one who checked. Send problems back to the author on the board or by a new task.
-- Use two orchestra:architect agents for big structural work split by area.`
+- For big structural work split by area, use two agents on different plans with room; orchestra:architect when an area needs this chat's tools.`
 
 const EDIT_TOOLS: Record<string, string> = {
   Edit: 'file_path',
@@ -755,6 +754,9 @@ const readQuotas = async ($: EngineInterface) => {
 const current = (l: OrchestraLimit, now: number): OrchestraLimit =>
   l.resetsAt !== undefined && Date.parse(l.resetsAt) <= now ? { kind: l.kind, percentUsed: 0 } : l
 
+const planLimits = (windows: OrchestraLimit[]) => windows.filter(w => w.kind === 'five_hour' || w.kind === 'seven_day')
+const usedStep = (percent: number) => Math.floor(percent / 10) * 10
+
 /**
  * One line per CLI for the routing prompt: used share in steps of 10 and the reset only near the limit.
  * The prompt sits before the whole conversation in the cache, so every change of its text makes the next
@@ -765,7 +767,7 @@ const usageLines = (claude: OrchestraLimit[], q: Partial<Record<OrchestraExterna
     ls
       .map(w => current(w, now))
       .map(l => {
-        const used = Math.min(100, Math.floor(l.percentUsed / 10) * 10)
+        const used = Math.min(100, usedStep(l.percentUsed))
         const reset = used >= 80 && l.resetsAt ? ` (resets ${clockAt(Date.parse(l.resetsAt), now)})` : ''
         return `${LIMIT_NAMES[l.kind] ?? l.kind} ${used >= 100 ? 'used up' : `${used}%+ used`}${reset}`
       })
@@ -782,6 +784,25 @@ const usageLines = (claude: OrchestraLimit[], q: Partial<Record<OrchestraExterna
     q.agy?.credits ? `- agy: ${q.agy.credits}` : '',
     q.kimi?.note ? `- kimi plan usage: ${q.kimi.note}` : '',
   ].filter(Boolean)
+}
+
+/** Where work should go, by level. Steps of 10 and no reset times: this text too must stay the same between small changes. */
+const roomLine = (claude: OrchestraLimit[], q: Partial<Record<OrchestraExternal, OrchestraQuota>>, now: number, catalog: OrchestraModel[]) => {
+  const pools = [
+    { name: 'claude', windows: planLimits(claude) },
+    { name: 'codex', windows: freshQuota(q.codex, now)?.windows ?? [] },
+    { name: 'copilot', windows: freshQuota(q.copilot, now)?.windows ?? [] },
+    ...(freshQuota(q.agy, now)?.groups ?? []).map(g => ({ name: `agy ${g.name}`, windows: g.windows })),
+  ].flatMap(({ name, windows }) => {
+    const room = roomOf(windows.map(w => ({ kind: w.kind, percentUsed: usedStep(current(w, now).percentUsed) })), now)
+    return room === undefined ? [] : [{ name, room }]
+  }).sort((a, b) => b.room - a.room)
+  const levels = (['plenty', 'some', 'tight'] as const).flatMap(level => {
+    const names = pools.filter(p => roomLevel(p.room) === level).map(p => p.name)
+    return names.length ? [`${level}: ${names.join(', ')}`] : []
+  })
+  const free = catalog.some(m => m.provider === 'opencode' && /^opencode\/.+-free$/.test(m.id) && !m.blocked && !m.stale)
+  return [levels.length ? `Room now: ${levels.join('; ')}.` : '', free ? 'No quota: opencode free models.' : ''].filter(Boolean).join(' ')
 }
 
 /** The readings come from each CLI's default account, so they say nothing about another one in use. */
@@ -899,7 +920,7 @@ Task from ${from}:
 ${input.task}
 
 Files you own: ${owned.length > 0 ? owned.join(', ') : 'none named; change only what the task needs'}.
-${input.write === false ? 'This is a read-only task: change no files.\n' : ''}${input.provider === 'agy' ? 'Shell commands are not available here: use file tools only, and list in your report the checks someone else must run.\n' : ''}Files other agents hold right now (do not edit them): ${held.filter(([, c]) => c.label !== label).map(([p, c]) => `${p} (${c.label})`).join(', ') || 'none'}.
+${input.write === false ? 'This is a read-only task: change no files.\n' : ''}${input.provider === 'agy' ? 'You run headless. Use file tools to read and edit only inside the project folder. Shell commands and paths outside the project require approval nobody can give and end the run. Leave checks to whoever called you and list pending checks in your report.\n' : ''}Files other agents hold right now (do not edit them): ${held.filter(([, c]) => c.label !== label).map(([p, c]) => `${p} (${c.label})`).join(', ') || 'none'}.
 Other agents running: ${live.map(a => `${a.label} [${PROVIDER_NAMES[a.provider]}] ${oneLine(a.task, 80)}`).join('; ') || 'none'}.
 Notes for you: ${allNotes.filter(n => n.to === label || n.to === group).map(line).join(' | ') || 'none'}.
 Recent board: ${allNotes.slice(-8).map(n => oneLine(line(n), 200)).join(' | ') || 'empty'}.
@@ -1109,10 +1130,36 @@ const probeModels = async ($: EngineInterface, { provider, model, account }: Del
   return `${refused ? 'refused' : 'failed'} ${name}: ${oneLine(said.find(line => REFUSAL_RE.test(line)) ?? said.at(-1) ?? `exit ${run.exitCode}`, 110)}`
 }
 
-const startExternal = async ($: EngineInterface, input: DelegateInput) => {
+// Starts of one turn run at once: each pick waits for the one before, and counts it until its agent is listed.
+let pickQueue: Promise<unknown> = Promise.resolve()
+const picking: Partial<Record<OrchestraProvider, number>> = {}
+
+const startExternal = async ($: EngineInterface, input: DelegateInput): Promise<{ result: string }> => {
+  if (!input.task?.trim()) return { result: 'Error: task is required.' }
+  if (input.provider === undefined) {
+    if (input.account !== undefined || input.model !== undefined) return { result: 'Error: provider is required when specifying an account or model.' }
+    const pick = pickQueue.catch(() => {}).then(async () => {
+      // The active accounts may have changed on disk since the last start.
+      await signInFor($, 'codex')
+      const route = await recommend($, input)
+      if (route.action === 'stay') return { result: 'Error: do this small task in this chat or name a provider.' }
+      const chosen = [route.selected, ...route.alternatives].find(r => r !== undefined && r.model.provider !== 'claude')
+      if (!chosen) return { result: `Error: no eligible external model. ${route.excluded.slice(0, 4).join('; ')}` }
+      const provider = chosen.model.provider as OrchestraExternal
+      picking[provider] = (picking[provider] ?? 0) + 1
+      return { provider, model: chosen.model.id, effort: chosen.effort }
+    })
+    pickQueue = pick
+    const picked = await pick
+    if (picked.provider === undefined) return { result: picked.result }
+    try {
+      return await startExternal($, { ...input, ...picked, autoSelected: true, autoEffort: input.effort === undefined })
+    } finally {
+      picking[picked.provider]! -= 1
+    }
+  }
   const provider = input.provider
   if (provider === undefined || !EXTERNAL.includes(provider)) return { result: `Error: provider must be one of ${EXTERNAL.map(p => `"${p}"`).join(', ')}.` }
-  if (!input.task?.trim()) return { result: 'Error: task is required.' }
   const { error, signIn } = await signInFor($, provider, input.account?.trim() || undefined)
   if (error) return { result: error }
   const files = [...new Set(await Promise.all((input.files ?? []).map(path => absolutePath($, path))))]
@@ -1227,14 +1274,19 @@ const recommend = async ($: EngineInterface, input: DelegateInput) => {
   const profile = await $.store.get('routingProfile').catch(() => undefined)
   const history = await $.store.get('routingHistory').catch(() => undefined)
   const use = usedAccounts(input)
-  const currentModels = await liveCatalog($, use)
+  const currentModels = (await liveCatalog($, use)).filter(m => input.model !== undefined || !neverPick(m))
   const allowHost = input.provider === undefined && input.tier === 'small'
   const native = allowHost ? ['haiku', 'sonnet', 'opus'].map(id => ({ ...autoModel('claude'), id, efforts: ['low', 'medium', 'high'] })) : []
+  const claude = { windows: planLimits(await read($, limits)), source: 'Claude Code', at: now }
+  const running = { ...picking }
+  for (const agent of Object.values(await read($, agents))) {
+    if (agent.isRunning) running[agent.provider] = (running[agent.provider] ?? 0) + 1
+  }
   return chooseRoute([...native, ...currentModels], {
     host: 'claude', provider: input.provider, model: input.model, effort: input.effort,
     tier: input.tier, kind: input.kind, contextTokens: input.contextTokens, maxOutputTokens: input.maxOutputTokens,
     eligibleProviders: (allowHost ? PROVIDER_ORDER : EXTERNAL).filter(p => input.write !== false || p !== 'junie'),
-  }, { profile: profile as NonNullable<Parameters<typeof chooseRoute>[2]>['profile'], history: history as NonNullable<Parameters<typeof chooseRoute>[2]>['history'], usage: defaultUsage(await read($, quotas), use), now })
+  }, { profile: profile as NonNullable<Parameters<typeof chooseRoute>[2]>['profile'], history: history as NonNullable<Parameters<typeof chooseRoute>[2]>['history'], usage: { ...defaultUsage(await read($, quotas), use), claude }, running, now })
 }
 
 export const register: Register = on => {
@@ -1261,7 +1313,7 @@ export const register: Register = on => {
     await $.tool.register({
       name: 'delegate',
       description:
-        'Run a task on an external CLI agent in the background: provider "codex" (OpenAI Codex CLI), "agy" (Google Antigravity CLI: Gemini, 1M context), "opencode" (OpenCode CLI: free models), "copilot" (GitHub Copilot CLI) or "kimi" (Kimi Code CLI). It shows in the orchestra pane with its model, effort and live activity, the files you give it are claimed for it, it sees the board, and its final report is posted to the board (and sent back to the orchestrator as a message). action "start" (default) needs provider, task and label; "stop" needs id; "list" shows the external agents; "probe" (optional provider) sends every model one tiny prompt and records which ones the account accepts.',
+        'Run a task on an external CLI agent in the background: provider "codex" (OpenAI Codex CLI), "agy" (Google Antigravity CLI: Gemini, 1M context), "opencode" (OpenCode CLI: free models), "copilot" (GitHub Copilot CLI) or "kimi" (Kimi Code CLI). It shows in the orchestra pane with its model, effort and live activity, the files you give it are claimed for it, it sees the board, and its final report is posted to the board (and sent back to the orchestrator as a message). Action "start" (default) needs task and label. Omit provider to let Orchestra pick by fit and quota left. "stop" needs id. "list" shows the external agents. "probe" (optional provider) sends every model one tiny prompt and records which ones the account accepts.',
       inputSchema: {
         type: 'object',
         properties: {
@@ -1269,7 +1321,7 @@ export const register: Register = on => {
           provider: { type: 'string', enum: EXTERNAL },
           task: { type: 'string', description: 'Full, self-contained instructions: the agent sees nothing of this conversation.' },
           label: { type: 'string', description: 'Short name for the pane and the board, e.g. "codex-review".' },
-          model: { type: 'string', description: 'A model id from the orchestra routing list; omit for the CLI default.' },
+          model: { type: 'string', description: 'A model id from the Orchestra routing list. Requires provider. Omit to let Orchestra pick.' },
           effort: { type: 'string', enum: ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max', 'ultra'] },
           tier: { type: 'string', enum: TIERS },
           kind: { type: 'string', enum: KINDS },
@@ -1363,7 +1415,10 @@ export const register: Register = on => {
   on('prompt.compose', async ($, e, next) => {
     const { sections } = await next(e)
     const now = await $.clock.now()
-    const text = routing(await liveCatalog($), [...usageLines(await read($, limits), defaultUsage(await read($, quotas)), await premiumUsed($), now), ...accountLines()], now)
+    const models = await liveCatalog($)
+    const claude = await read($, limits)
+    const usage = defaultUsage(await read($, quotas))
+    const text = routing(models, [...usageLines(claude, usage, await premiumUsed($), now), roomLine(claude, usage, now, models), ...accountLines()].filter(Boolean), now)
     const lean = (await isLean($)) ? [{ id: 'orchestra:lean', text: LEAN_ORCHESTRATOR, scope: 'session' as const }] : []
     return { sections: [...sections, { id: 'orchestra:routing', text, scope: 'session' as const }, ...lean] }
   })

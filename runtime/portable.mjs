@@ -308,8 +308,8 @@ export class OrchestraRuntime {
   }
 
   async #lastQuotas() {
-    const hour = Date.now() - 3_600_000
-    return Object.fromEntries(Object.entries(await this.#readStateFile('quotas.json', {})).filter(([, quota]) => quota?.at > hour))
+    const cutoff = Date.now() - 6 * 3_600_000
+    return Object.fromEntries(Object.entries(await this.#readStateFile('quotas.json', {})).filter(([, quota]) => quota?.at > cutoff))
   }
 
   async #reconcileQuotaBlocks(providers, snap) {
@@ -377,6 +377,10 @@ export class OrchestraRuntime {
       return row ? [row.id + key.slice(row.key.length)] : []
     }
     const history = {}
+    const running = {}
+    for (const run of runs) {
+      if (['running', 'queued'].includes(runStatus(run))) running[run.provider] = (running[run.provider] ?? 0) + 1
+    }
     const outcomes = runs.filter(finished).sort((a, b) => (a.finishedAt ?? 0) - (b.finishedAt ?? 0))
     for (const run of outcomes) {
       const key = `${modelKey(run)}:${run.tier}`
@@ -405,7 +409,7 @@ export class OrchestraRuntime {
       ...args,
       host: !excludedProviders.length && PROVIDER_ORDER.includes(this.#host) ? this.#host : undefined,
       eligibleProviders: eligibleProviders.filter(id => !excludedProviders.includes(id)),
-    }, { profile, usage: quota, history, blocked: [...blocked] })
+    }, { profile, usage: quota, history, running, blocked: [...blocked] })
     return { ...result, laya: !launch && await layaShadow(this.#config.laya, args.summary, result) || undefined }
   }
 

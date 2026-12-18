@@ -60,7 +60,7 @@ test('checks group quota, freshness, context and sourced API cost before scoring
   const result = chooseRoute([a, b, c], { tier: 'complex' }, { usage, now })
   assert.equal(result.selected.model.id, b.id)
   assert.match(result.excluded.join(' '), /quota exhausted/)
-  assert.equal(chooseRoute([a], { tier: 'complex' }, { usage, now: now + 1_900_000 }).selected.model.id, a.id)
+  assert.equal(chooseRoute([a], { tier: 'complex' }, { usage, now: now + 6 * 3_600_000 + 1 }).selected.model.id, a.id)
   assert.match(chooseRoute([b], { model: b.id, contextTokens: b.window + 1 }).excluded[0], /context too small/)
   const request = { provider: 'opencode', model: c.id, contextTokens: 1000, maxOutputTokens: 1000 }
   const key = 'opencode:deepseek/reasoner'

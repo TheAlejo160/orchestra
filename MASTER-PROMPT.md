@@ -13,7 +13,7 @@ It detects which AI agents are installed on the machine and adapts to them. Each
 
 ---
 
-I want you to build or upgrade **orchestra** (version 0.18.0 or later): a multi-agent orchestrator. It splits work between Claude subagents and the agents of other CLIs installed on my machine, makes them coordinate without stepping on each other, and shows it all in a pane. It must work with all coding AIs, not only Claude Code.
+I want you to build or upgrade **orchestra** (version 0.19.0 or later): a multi-agent orchestrator. It splits work between Claude subagents and the agents of other CLIs installed on my machine, makes them coordinate without stepping on each other, and shows it all in a pane. It must work with all coding AIs, not only Claude Code.
 
 It has three surfaces that share one runtime:
 
@@ -88,7 +88,7 @@ Show me a table of each detected agent (version, models, whether it is signed in
 - Whether any must always run on automatic, with no model or effort chosen. For example: Copilot, on a plan where the CLI itself picks the model, always runs on `auto`.
 - Which model to use by default when I name none. For example, in OpenCode, the free model I prefer.
 - Which models of each CLI to **exclude**.
-- **The spending order:** which quotas to spend before the Claude Code limits. For example: Antigravity offers Claude Opus and Sonnet on its own quota, so it is worth spending that before the Claude Code 5-hour and weekly limits.
+- **How to balance quotas:** how to spread work evenly across every plan so no quota is lost at its reset, weighing Claude Code's 5-hour and weekly limits alongside other plans such as Antigravity's own quota for Claude models, and leaving free models for when plans run low.
 
 Save my answers to a user config file that the mod reads at startup, for example `~/.config/orchestra/providers.json`. Then I can edit it later without touching code: turn an agent on or off, change its plan, its default model or its exclusions, or add a new agent. If an agent in the file is not installed, the mod ignores it and says so.
 
@@ -163,7 +163,7 @@ It goes in a `prompt.compose` section (`scope: 'session'`) generated from the **
    - **how hard it is;**
    - **how much context it needs:** heavy work goes to the largest windows in the catalog;
    - **whether it needs this chat's tools, skills or context:** then it goes to a Claude subagent;
-   - **what it costs**, in this order: free first; then other plans' quotas, including a provider's own quota for Claude models; the Claude Code limits last, and only for what truly needs them.
+   - **quota left and balance:** score by the tightest window (5h, week, month, with a little more room near reset; plenty 60%+, some 25-59%, tight under 25%; readings up to 6h old) and count Claude's 5h and weekly limits too. Plans above 50% gain points and those below lose them, so an idle Codex or Gemini goes ahead of a free model and of Claude, while free models win when plans run low. Agents already running on a provider cost it points so parallel parts spread, and small tasks stay in the chat unless its own plan is tight.
 3. Set the **effort to the part, not to the model:** low for mechanical work, medium for routine, high for real design and logic, xhigh/max only for the hardest reasoning.
 4. Mix providers when it helps: one plans, others build separate pieces in parallel, and **a different model** reviews or audits. Use as few agents as the task needs. The orchestrator does a small task alone.
 5. When launching agents, say in one line which model does which part and why, so I can redirect.
@@ -181,7 +181,7 @@ For the judgment to work, the routing text includes:
 - `reviewer` (sonnet, high): reviews another agent's finished work, runs the tests and posts its verdict.
 - `polisher` (haiku, low)
 
-The portable `route` tool applies the same policy through `chooseRoute`, by task kind, difficulty, quota, available effort, profile preferences and past outcomes, and names the models it skipped for their tier. In Claude Code, the routing prompt lists only the newest open Codex model per line, and `delegate` rejects an unusable reviewer before the task runs.
+The portable `route` tool applies the same policy through `chooseRoute`, by task kind, difficulty, quota room (from readings up to 6 hours old), running agents on each provider, available effort, profile preferences and past outcomes, and names the models it skipped for their tier; `delegate` `start` without `provider` lets orchestra choose by fit, difficulty and quota left, while a named provider or model always wins. In Claude Code, the routing prompt lists only the newest open Codex model per line, and `delegate` rejects an unusable reviewer before the task runs.
 
 The routing text says that every Agent call sets `model` and `effort` for its part, even when that differs from the role's default. Every role carries the team rules: edit only its own files; if an edit is refused, do not work around it with Bash, but write to the owner on the board; read the board when starting; finish with a short report.
 

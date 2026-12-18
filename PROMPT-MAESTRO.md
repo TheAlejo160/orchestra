@@ -13,7 +13,7 @@ Detecta qué agentes de IA hay instalados en el equipo y se adapta a ellos. Cada
 
 ---
 
-Quiero que construyas o mejores **orchestra** (versión 0.18.0 o posterior): un orquestador multiagente. Reparte el trabajo entre subagentes de Claude y agentes de otras CLIs instaladas en mi equipo, hace que se coordinen sin pisarse y lo muestra todo en un panel. Debe funcionar con todas las IA de programación, no solo con Claude Code.
+Quiero que construyas o mejores **orchestra** (versión 0.19.0 o posterior): un orquestador multiagente. Reparte el trabajo entre subagentes de Claude y agentes de otras CLIs instaladas en mi equipo, hace que se coordinen sin pisarse y lo muestra todo en un panel. Debe funcionar con todas las IA de programación, no solo con Claude Code.
 
 Tiene tres superficies que comparten un mismo runtime:
 
@@ -88,7 +88,7 @@ Enséñame una tabla con cada agente detectado (versión, modelos, si tiene sesi
 - Si alguno debe ir siempre en automático, sin elegir modelo ni esfuerzo. Ejemplo: Copilot en un plan que deja elegir el modelo a la propia CLI va siempre en `auto`.
 - Qué modelo uso por defecto cuando no indico ninguno. Ejemplo: en OpenCode, el modelo gratuito que yo prefiera.
 - Qué modelos de cada CLI quiero **excluir**.
-- **El orden de gasto:** qué cuotas se gastan antes que los límites de Claude Code. Ejemplo: Antigravity ofrece Claude Opus y Sonnet con su propia cuota, así que conviene gastar esa antes que los límites de 5 h y semanales de Claude Code.
+- **Cómo equilibrar las cuotas:** cómo repartir el trabajo de forma pareja entre todos los planes para no perder cuota al reiniciarse, contando los límites de 5 h y semanales de Claude Code junto con otros planes como la cuota propia de Antigravity para modelos de Claude, y dejando los modelos gratis para cuando los planes van justos.
 
 Guarda mis respuestas en un archivo de configuración del usuario que el mod lea al arrancar, por ejemplo `~/.config/orchestra/providers.json`. Así podré editarlo luego sin tocar código: activar o desactivar un agente, cambiar su plan, su modelo por defecto o sus exclusiones, o añadir un agente nuevo. Si un agente del archivo no está instalado, el mod lo ignora y lo dice.
 
@@ -156,7 +156,7 @@ Va en una sección de `prompt.compose` (`scope: 'session'`) generada a partir de
    - **qué tan difícil es;**
    - **cuánto contexto necesita:** para trabajos pesados, las ventanas más grandes del catálogo;
    - **si necesita las herramientas, skills o contexto de este chat**, y entonces va a un subagente de Claude;
-   - **cuánto cuesta**, en este orden: lo gratis primero; luego las cuotas de otros planes, incluida la cuota propia de un proveedor que ofrece modelos de Claude; los límites de Claude Code al final y para lo que de verdad lo necesite.
+   - **cuota restante y equilibrio:** puntúa por la ventana más justa (5 h, semanal o mensual, con un poco más de margen cerca del reinicio, holgado desde 60 %, medio de 25 % a 59 % y ajustado debajo de 25 %, con lecturas de hasta 6 horas) y cuenta también los límites de 5 h y semanal de Claude. Los planes sobre el 50 % suman puntos y por debajo pierden, así un Codex o Gemini con poco uso pasa antes que un modelo gratis y que Claude, y los modelos gratis ganan cuando los planes van justos. Cada agente activo en un proveedor le resta puntos para repartir el trabajo en paralelo, y las tareas pequeñas se quedan en el chat salvo cuando su propio plan está ajustado.
 3. Fija el **esfuerzo según la parte**, no según el modelo: bajo para lo mecánico, medio para lo rutinario, alto para diseño y lógica de verdad, xhigh/max solo para el razonamiento más difícil.
 4. Mezcla proveedores cuando ayude: uno planifica, otros construyen piezas separadas en paralelo y **otro modelo distinto** revisa o audita. Usa tan pocos agentes como pida la tarea. Una tarea pequeña la hace el orquestador solo.
 5. Al lanzar agentes, explica en una línea qué modelo hace qué parte y por qué, para que yo pueda corregir.
@@ -174,7 +174,7 @@ Para que el criterio funcione, el texto de reparto incluye:
 - `reviewer` (sonnet, high): revisa el trabajo terminado de otro, ejecuta los tests y publica su veredicto.
 - `polisher` (haiku, low)
 
-La herramienta portátil `route` aplica la misma política con `chooseRoute`, según tipo de tarea, dificultad, cuota, esfuerzo disponible, preferencias del perfil y resultados previos, y nombra los modelos que descartó por su nivel. En Claude Code, el prompt de reparto lista solo el modelo abierto más nuevo de Codex por línea, y `delegate` rechaza un revisor inservible antes de lanzar la tarea.
+La herramienta portátil `route` aplica la misma política con `chooseRoute`, según tipo de tarea, dificultad, margen de cuota (con lecturas de hasta 6 horas), agentes activos por proveedor, esfuerzo disponible, preferencias del perfil y resultados previos, y nombra los modelos que descartó por su nivel, mientras que `delegate` con `start` y sin `provider` deja elegir a orchestra por encaje, dificultad y cuota restante, aunque un proveedor o modelo nombrado siempre manda. En Claude Code, el prompt de reparto lista solo el modelo abierto más nuevo de Codex por línea, y `delegate` rechaza un revisor inservible antes de lanzar la tarea.
 
 El texto de reparto dice que cada llamada a Agent fija `model` y `effort` según la parte, aunque cambie lo predeterminado del rol. Todos llevan las reglas del equipo: editar solo sus archivos; si se rechaza una edición, no rodearla con Bash sino escribir al dueño en el tablero; leer el tablero al empezar; terminar con un informe breve.
 

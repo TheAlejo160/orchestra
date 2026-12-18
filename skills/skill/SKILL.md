@@ -29,7 +29,8 @@ Follow the field's conventions and data structures; use OOP when it clarifies. F
 ## Models and effort
 
 - The person's named model, provider or effort wins for exactly that part.
-- Otherwise judge per part: work kind, model strengths, difficulty, context size, need for this chat's tools (use a Claude subagent), cost (free, then other plans, then this chat). Never pick a refused model or assign an auto-only provider.
+- Otherwise judge per part: work kind, model strengths, difficulty, context size, need for this chat's tools (use a Claude subagent), quota balance. Never pick a refused model or assign an auto-only provider.
+- Quota left at a reset is lost: give parts first to plans with plenty of room (`panel` shows it), spread parallel parts across them, and keep plans under 25% for what no other can do. Omit `provider` in `delegate` to let orchestra pick.
 - Effort: low mechanical, medium routine, high design/logic and reviews, xhigh/max only hardest reasoning.
 - Say the split in one line before launching.
 
@@ -69,4 +70,4 @@ If a session ran out of quota elsewhere, or the person says "continue what I had
 
 ## Without the Claude Code mod
 
-For Codex, Copilot, Gemini/Antigravity, OpenCode, Kimi, Cursor: if the MCP server is installed, use `route` (recommendation), `delegate` (one bounded task; small tasks stay here), `board` (coordinate), `panel` (availability, quota, activity, reports), `report` (a finished run, by `id`), `feedback` (after verifying a report), `handoff` (continue elsewhere). If a named model or effort is unavailable, ask for another. Talk and code lean: give each part its own files, run parallel parts at once, use the cheapest good model per part, and have a different model review. Start other CLIs from the shell only if asked. The server claims the files you give `delegate`; your own edits are not guarded, so keep writers on disjoint files.
+For Codex, Copilot, Gemini/Antigravity, OpenCode, Kimi, Cursor: if the MCP server is installed, use `route` (recommendation), `delegate` (one bounded task; small tasks stay here), `board` (coordinate), `panel` (availability, quota, activity, reports), `report` (a finished run, by `id`), `feedback` (after verifying a report), `handoff` (continue elsewhere). If a named model or effort is unavailable, ask for another. Talk and code lean: give each part its own files, run parallel parts at once, pick per part a good model with quota to spare, and have a different model review. Start other CLIs from the shell only if asked. The server claims the files you give `delegate`; your own edits are not guarded, so keep writers on disjoint files.

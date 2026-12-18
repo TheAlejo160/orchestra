@@ -1,4 +1,4 @@
-import type { OrchestraModel, OrchestraProvider, OrchestraQuota } from '../types/index.d.ts'
+import type { OrchestraLimit, OrchestraModel, OrchestraProvider, OrchestraQuota } from '../types/index.d.ts'
 
 /** Extracts a model line and version, ignoring embedded reasoning-effort suffixes. */
 const lineOf = (id: string) => {
@@ -50,6 +50,7 @@ export type RouteRequest = {
 type RouteOptions = {
   profile?: Profile
   usage?: Partial<Record<OrchestraProvider, OrchestraQuota>>
+  running?: Partial<Record<OrchestraProvider, number>>
   history?: Record<string, Usage>
   now?: number
   blocked?: string[]
@@ -61,6 +62,7 @@ type Route = {
   estimatedUsd?: number
   priceSource?: string
   quotaUsed?: number
+  room?: number
   quotaSource?: string
   score: number
   reason: string
@@ -73,11 +75,13 @@ const personal: Record<Tier, string[]> = {
   critical: ['gpt-astra', 'claude-fable', 'claude-mythos', 'fable', 'gemini-carbon', 'opus'],
 }
 
-const capability = (id: string): Tier => {
-  if (/astra|fable|mythos|carbon/i.test(id)) return 'critical'
+// Top of each line: Claude Fable/Mythos, GPT Astra, Gemini Carbon (agy's "Orchestrator (Carbon)" says so only in its name).
+const capability = (id: string, name = ''): Tier => {
+  if (/astra|fable|mythos|carbon/i.test(id) || /\(carbon\)/i.test(name)) return 'critical'
   if (/opus|argon|neon-x?high$|gpt-[\d.]+-sol$|\bpro\b|(?:^|[/-])k3$/.test(id)) return 'complex'
-  if (/deepseek/.test(id)) return 'medium'
-  if (/haiku|luna|hydrogen|junie-lite|flash|nano|mini\b/.test(id)) return 'small'
+  if (/deepseek|hydrogen-(?:medium|x?high)$/.test(id)) return 'medium'
+  // \bmini: without it every "gemini" id counts as small.
+  if (/haiku|luna|hydrogen|junie-lite|flash|nano|\bmini\b/.test(id)) return 'small'
   return 'medium'
 }
 
@@ -95,13 +99,37 @@ const taskFit = (model: OrchestraModel, kind: RouteRequest['kind']) => {
   return 0
 }
 
-const quotaFor = (model: OrchestraModel, quota: OrchestraQuota | undefined, now: number) => {
-  if (!quota || now - quota.at > 30 * 60_000) return undefined
+/** Quota left in the tightest window, with a small boost near its reset. */
+export const roomOf = (windows: OrchestraLimit[], now: number): number | undefined => {
+  let room: number | undefined
+  for (const window of windows) {
+    if (!Number.isFinite(window.percentUsed)) continue
+    const reset = Date.parse(window.resetsAt ?? '')
+    const left = reset <= now ? 100 : Math.max(0, Math.min(100, 100 - window.percentUsed))
+    const length = window.kind === 'five_hour' ? 5 * 3_600_000
+      : window.kind?.startsWith('seven_day') ? 7 * 86_400_000
+      : window.kind === 'month' ? 30 * 86_400_000 : 0
+    const fraction = length && Number.isFinite(reset) ? Math.max(0.75, Math.min(1, (reset - now) / length)) : 1
+    room = Math.min(room ?? 100, left / fraction)
+  }
+  return room
+}
+
+export type Room = 'plenty' | 'some' | 'tight'
+export const roomLevel = (room: number): Room => room >= 60 ? 'plenty' : room >= 25 ? 'some' : 'tight'
+const roomReason: Record<Room, string> = { plenty: 'plenty of room', some: 'some room', tight: 'tight quota' }
+
+/** A reading up to 6 hours old: usage only grows until a reset, so it still says who has room. */
+export const freshQuota = (quota: OrchestraQuota | undefined, now: number) =>
+  quota && now - quota.at <= 6 * 3_600_000 ? quota : undefined
+
+const quotaFor = (model: OrchestraModel, quota: OrchestraQuota | undefined): OrchestraLimit[] => {
+  if (!quota) return []
   const slug = (name: string) => name.toLowerCase().replace(/[ .]+/g, '-')
-  const windows = [...quota.windows, ...(quota.groups ?? []).filter(group =>
-    group.models.some(name => slug(model.id).startsWith(slug(name)))).flatMap(group => group.windows)]
-  const current = windows.filter(w => Number.isFinite(w.percentUsed) && (!w.resetsAt || Date.parse(w.resetsAt) > now))
-  return current.length ? Math.max(...current.map(w => w.percentUsed)) : undefined
+  const id = slug(model.id)
+  const label = slug(model.name ?? '')
+  return [...quota.windows, ...(quota.groups ?? []).filter(group =>
+    group.models.some(name => id.startsWith(slug(name)) || label.startsWith(slug(name)))).flatMap(group => group.windows)]
 }
 
 const effortFor = (model: OrchestraModel, tier: Tier) => {
@@ -117,9 +145,13 @@ const effortFor = (model: OrchestraModel, tier: Tier) => {
 type RoutingDecision = { action: 'stay' | 'delegate'; selected?: Route; alternatives: Route[]; excluded: string[] }
 
 export function chooseRoute(models: OrchestraModel[], request: RouteRequest, options: RouteOptions = {}): RoutingDecision {
-  const { profile = {}, history = {}, usage = {}, now = Date.now() } = options
+  const { profile = {}, history = {}, usage = {}, running = {}, now = Date.now() } = options
   const tier = request.tier ?? 'medium'
   const wanted = TIERS.indexOf(tier)
+  const hostQuota = request.host ? freshQuota(usage[request.host], now) : undefined
+  const hostRoom = roomOf(hostQuota?.windows ?? [], now)
+  const hostTight = hostRoom !== undefined && roomLevel(hostRoom) === 'tight'
+  const hostBonus = tier === 'small' ? (hostTight ? 0 : 24) : 5
   const userPreferences = profile.prefer?.[tier]
   const builtInPreferences = userPreferences === undefined && profile.name === 'personal' ? personal[tier] : []
   const known = models.filter(model => (!request.provider || request.provider === model.provider) &&
@@ -142,10 +174,14 @@ export function chooseRoute(models: OrchestraModel[], request: RouteRequest, opt
       : userPreferences.findIndex(id => id === key || id === model.id || model.id.replace(/-(low|medium|high|xhigh|max)$/, '') === id)
     const billing = billingFor(model, profile)
     const price = profile.pricing?.[key]
-    const quotaUsed = quotaFor(model, usage[model.provider], now)
+    const quota = freshQuota(usage[model.provider], now)
+    const windows = quotaFor(model, quota)
+    const used = windows.filter(w => Number.isFinite(w.percentUsed))
+      .map(w => Date.parse(w.resetsAt ?? '') <= now ? 0 : w.percentUsed)
+    const quotaUsed = used.length ? Math.max(...used) : undefined
     const embedded = effortInName(model.id)
     const effort = request.effort ?? effortFor(model, tier)
-    const level = TIERS.indexOf(capability(model.id))
+    const level = TIERS.indexOf(capability(model.id, model.name))
     const estimatedUsd = price && request.contextTokens !== undefined && request.maxOutputTokens !== undefined
       ? (price.inputPerMillion * request.contextTokens + price.outputPerMillion * request.maxOutputTokens) / 1_000_000
       : undefined
@@ -170,18 +206,24 @@ export function chooseRoute(models: OrchestraModel[], request: RouteRequest, opt
     const targetEffort = [2, 3, 4, 5][wanted] ?? 3
     const samples = (stat?.accepted ?? 0) + (stat?.rejected ?? 0) + (stat?.failures ?? 0)
     const evidence = samples === 0 ? 0 : (6 * ((stat?.accepted ?? 0) - (stat?.rejected ?? 0) - (stat?.failures ?? 0))) / (samples + 3)
+    const room = roomOf(windows, now)
     const score = 100 - Math.abs(level - wanted) * 15 - (effortLevel < 0 ? 0 : Math.abs(effortLevel - targetEffort) * 2)
-      + (model.provider === request.host ? (tier === 'small' ? 24 : 5) : 0)
+      + (model.provider === request.host ? hostBonus : 0)
       + (preferred < 0 ? 0 : Math.max(5, 16 - preferred * 2))
-      + (billing === 'free' || billing === 'local' ? 8 : billing === 'metered' ? -12 : billing === 'unknown' ? -20 : 0)
-      - (quotaUsed === undefined ? 3 : Math.max(0, quotaUsed - 50) / 2)
+      // Free is worth a plan at half its quota: it takes over only when the plans run below that.
+      + (billing === 'free' || billing === 'local' ? 3 : billing === 'metered' ? -12 : billing === 'unknown' ? -20 : 0)
+      + (room === undefined ? -3 : (room - 50) / (room >= 50 ? 4 : 2))
+      - 5 * (running[model.provider] ?? 0)
+      // The newest open version of a line goes first; an older one stays for when it is named or the newer one is shut.
+      - (request.model || newestBuiltIns.has(model) ? 0 : 4)
       - Math.min(10, (estimatedUsd ?? 0) * 10) + evidence + taskFit(model, request.kind)
       - (model.provider === 'junie' && (stat?.runs ?? 0) <= (stat?.failures ?? 0) ? 10 : 0)
     if (model.provider === 'codex' && preferred >= 0) preferredCodex.add(model.id)
     routes.push({
-      model, effort, billing, estimatedUsd, priceSource: price?.source, quotaUsed, quotaSource: quotaUsed === undefined ? undefined : usage[model.provider]?.source,
+      model, effort, billing, estimatedUsd, priceSource: price?.source, room, quotaUsed, quotaSource: quotaUsed === undefined ? undefined : quota?.source,
       score, reason: [request.kind ? `${tier} ${request.kind}` : `${tier} task`, billing, model.provider === request.host ? 'host' : '', preferred >= 0 ? 'profile preference' : '',
-        quotaUsed === undefined ? 'quota unknown' : `${Math.round(quotaUsed)}% used`, samples ? `${samples} recorded outcomes` : ''].filter(Boolean).join(' · '),
+        quotaUsed === undefined ? 'quota unknown' : `${Math.round(quotaUsed)}% used`, room === undefined ? '' : roomReason[roomLevel(room)],
+        samples ? `${samples} recorded outcomes` : ''].filter(Boolean).join(' · '),
     })
   }
   routes.sort((a, b) => {
@@ -189,7 +231,8 @@ export function chooseRoute(models: OrchestraModel[], request: RouteRequest, opt
     const version = newer(x.version, y.version) ? -1 : newer(y.version, x.version) ? 1 : 0
     return b.score - a.score || x.line.localeCompare(y.line) || version || a.model.id.localeCompare(b.model.id)
   })
-  const stay = tier === 'small' && !request.provider && !request.model
+  const small = tier === 'small' && !request.provider && !request.model
+  const stay = small && !hostTight
   const latestCodex = new Set(newestPerLine(routes.filter(route => route.model.provider === 'codex')
     .map(route => route.model)).map(model => model.id))
   const eligible = routes.filter(({ model }) => (!stay || !request.host || model.provider === request.host) &&
@@ -202,5 +245,7 @@ export function chooseRoute(models: OrchestraModel[], request: RouteRequest, opt
     const next = chooseRoute(models, relaxed, options)
     alternatives = [...(next.selected ? [next.selected] : []), ...next.alternatives].slice(0, 3)
   }
-  return { action: stay ? 'stay' : 'delegate', selected, alternatives, excluded }
+  // A tight host keeps its small task when no other provider can take it.
+  const kept = stay || (small && (!selected || selected.model.provider === request.host))
+  return { action: kept ? 'stay' : 'delegate', selected, alternatives, excluded }
 }
